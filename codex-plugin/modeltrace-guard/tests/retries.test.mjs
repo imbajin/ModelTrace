@@ -8,12 +8,13 @@ import {
 } from '../scripts/state.mjs';
 import { handleHook, loadArtifacts } from '../scripts/guard.mjs';
 import { run } from './fixture-runner.mjs';
+import { SAMPLE_GPT_6_LUNA } from './sample-fixtures.mjs';
 
 // Isolated synthetic fixtures test the control protocol, NOT model identity or
 // fingerprint accuracy. Never call a model or write real monitoring evidence.
 const session = 'retry-protocol-synthetic-fixture';
 const minimum = (lo) => lo;
-const numbers = JSON.stringify(Array.from({ length: 300 }, (_, i) => (i * 37 + 11) % 355 + 1));
+const numbers = SAMPLE_GPT_6_LUNA;
 const event = (hook_event_name, extra = {}) => ({ session_id: session, hook_event_name, turn_id: 'turn-1', ...extra });
 const flags = (dir) => ['--session', session, '--data-dir', dir];
 const command = (dir, name, ...args) => run([name, ...flags(dir), ...args], {});

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import {
-  DEFAULTS, classifySample, dataDirectory, isDue, issue, newState, readState, schedule,
+  DEFAULTS, classifySample, dataDirectory, isDue, isMismatch, issue, newState, readState, schedule,
   recentComparable, sessionPath, setTurn, validateConfig, validateNumbers, withState,
 } from '../scripts/state.mjs';
 import { ROOT, challengeContext, handleHook, loadArtifacts, summarize } from '../scripts/guard.mjs';
@@ -132,6 +132,47 @@ test('one difference remains evidence and repeated matching alternatives escalat
   assert.equal(classifySample({ results: [{ model: 'expected', probability: 0.7 }] }, 'expected').outcome, 'compatible');
   assert.equal(classifySample({ results: [{ model: 'other', probability: 0.4 }, { model: 'expected', probability: 0.3 }] }, 'expected').outcome, 'inconclusive');
   assert.equal(classifySample(result, 'expected', [first, { prediction: 'third' }, { prediction: 'third' }]).outcome, 'difference_signal');
+
+  const rejected = classifySample({
+    decision: 'reject',
+    accepted_model: null,
+    unknown_probability: 0.91,
+    reject_reason: 'outside_library_or_incompatible',
+    reject_reason_zh: '未知/库外来源概率过高',
+    operating_point: 'default',
+    results: [
+      { model: 'other', probability: 0.05, in_library_probability: 0.7 },
+      { model: 'expected', probability: 0.02, in_library_probability: 0.2 },
+    ],
+  }, 'expected');
+  assert.equal(rejected.outcome, 'open_set_rejected');
+  assert.equal(rejected.decision, 'reject');
+  assert.equal(rejected.unknownProbability, 0.91);
+  assert.equal(rejected.rejectReasonZh, '未知/库外来源概率过高');
+  assert.equal(isMismatch({ expected: 'expected', ...rejected }), false);
+
+  const acceptedLowFloor = classifySample({
+    decision: 'accept',
+    accepted_model: 'expected',
+    unknown_probability: 0.12,
+    results: [{ model: 'expected', probability: 0.48, in_library_probability: 0.55 }],
+  }, 'expected');
+  assert.equal(acceptedLowFloor.outcome, 'compatible');
+  assert.equal(acceptedLowFloor.decision, 'accept');
+});
+
+test('submit records v6 open-set rejection for synthetic arithmetic sequence without triggering alert or retry', async (t) => {
+  const dir = await fixture(t);
+  await handleHook(event('SessionStart', { model: 'gpt-6-astra' }), dir);
+  const started = await run(['start', ...flags(dir), '--expected', 'gpt-6-astra', '--languages', 'en'], {});
+  const result = await run(['submit', ...flags(dir), '--challenge', started.pending.id, '--numbers', syntheticNumbers()], {});
+  assert.equal(result.accepted, true);
+  assert.equal(result.sample.outcome, 'open_set_rejected');
+  assert.equal(result.sample.decision, 'reject');
+  assert.ok(result.sample.unknownProbability > 0.5);
+  assert.ok(result.sample.rejectReasonZh);
+  assert.equal(result.notification, null);
+  assert.equal(result.confirmation, null);
 });
 
 test('confirmation never combines different languages, old epochs or distant hits', () => {

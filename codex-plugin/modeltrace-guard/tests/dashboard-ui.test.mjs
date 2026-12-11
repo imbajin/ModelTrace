@@ -139,3 +139,19 @@ test('dashboard shows a typed sampling failure separately from a model mismatch'
   context.render(state);
   assert.ok(!nodes['fork-note'].textContent.includes('invalid_json'));
 });
+
+test('dashboard renders v6 open-set rejected sample, rejection reason, and unknown probability bar', async () => {
+  const { context, nodes, state } = await fixture();
+  state.samples = [{
+    at: 2000, epoch: 1, challenge: 'open-set-1', expected: 'gpt-6-astra', prediction: 'gpt-6.2-sol',
+    outcome: 'open_set_rejected', decision: 'reject', unknownProbability: 0.875,
+    rejectReason: 'outside_library_or_incompatible', rejectReasonZh: '未知/库外来源概率过高（P(U) = 87.5%）',
+    language: 'en', actualCount: 300, requestedCount: 300, expectedWeight: 0.02, closedSetWeight: 0.08,
+    top3: [{ model: 'gpt-6.2-sol', closedSetWeight: 0.08 }],
+  }];
+  context.render(state);
+  assert.equal(nodes.latest.children[0].textContent, '未匹配（拒绝归因）');
+  assert.equal(nodes.latest.children[1].textContent, '拒绝归因（开集）');
+  assert.ok(nodes.latest.children.some((c) => c.textContent?.includes('未知/库外来源概率过高')));
+  assert.ok(nodes.weights.children.some((row) => row.children[0].textContent === '未知 / 库外模型 (U)' && row.children[2].textContent === '0.875'));
+});

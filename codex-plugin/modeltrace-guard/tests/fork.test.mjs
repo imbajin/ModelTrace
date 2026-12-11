@@ -12,10 +12,11 @@ import { BACKGROUND_EVENTS, BACKGROUND_TIMEOUT_SECONDS, handleBackgroundHook, wa
 import { cleanSnapshot, cleanupPending, CLEANUP_SOURCE_KINDS } from '../scripts/fork-cleanup.mjs';
 import { cleanupPath, freezeSnapshot, snapshotBoundaries, sourceSettings } from '../scripts/fork-snapshot.mjs';
 import { FORK_ROLE_MARKER, forkPrompt } from '../scripts/prompts.mjs';
+import { SAMPLE_GPT_6_ASTRA, SAMPLE_GPT_6_LUNA } from './sample-fixtures.mjs';
 
 // In-memory protocol double. No Codex process, provider, API or real task is
-// contacted; synthetic arrays test workflow invariants, never identification.
-const integers = JSON.stringify(Array.from({ length: 300 }, (_, i) => (i * 37 + 11) % 355 + 1));
+// contacted; saved reference fixtures test workflow invariants, never identification.
+const integers = SAMPLE_GPT_6_LUNA;
 async function fixture(t) {
   const directory = await mkdtemp(path.join(tmpdir(), 'modeltrace-fork-test-'));
   t.after(async () => { assert.equal(path.dirname(directory), path.resolve(tmpdir())); assert.ok(path.basename(directory).startsWith('modeltrace-fork-test-')); await rm(directory, { recursive: true, force: true }); });
@@ -615,12 +616,8 @@ test('background mismatch notifies before retry, then three mismatching retries 
 test('matching background retries advance automatically and release the work guard only after the full batch', async (t) => {
   const f = await fixture(t), { bank, analyzeGlobalOutputs } = await loadArtifacts();
   const classify = (text) => analyzeGlobalOutputs([{ text, expected_count: 300 }], bank).prediction;
-  let matching;
-  for (let seed = 1; seed < 100; seed++) {
-    const text = JSON.stringify(Array.from({ length: 300 }, (_, i) => (i * seed + seed * 17) % 355 + 1));
-    if (classify(text) !== classify(integers)) { matching = text; break; }
-  }
-  assert.ok(matching, 'fixture must offer two distinct predictions in the packaged bank');
+  const matching = SAMPLE_GPT_6_ASTRA;
+  assert.notEqual(classify(matching), classify(integers), 'fixture must offer two distinct predictions in the packaged bank');
   await f.command('start', '--expected', classify(matching), '--retry-count', '3');
   await handleBackgroundHook(managementEvent(f, 'start'), f.directory, {}, f.dependencies);
   const before = await readState(f.directory, f.session);

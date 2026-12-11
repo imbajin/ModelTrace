@@ -12,6 +12,7 @@ export function queueAlert(state, sample) {
     id: sample.challenge, at: sample.at, epoch: sample.epoch, level,
     expected: sample.expected, prediction: sample.prediction, reportedModel: sample.reportedModel,
     language: sample.language, closedSetWeight: sample.closedSetWeight, expectedWeight: sample.expectedWeight,
+    ...(sample.decision ? { decision: sample.decision, unknownProbability: sample.unknownProbability ?? null } : {}),
     acknowledgedAt: null, deliveryCount: 0, lastDeliveredAt: null, lastDeliveryTurn: null,
   };
   state.alerts.push(alert);
@@ -78,8 +79,16 @@ export function queueTelemetryAlert(state, telemetry, now = Date.now(), { consec
   return alert;
 }
 
+const CLOSE_MODEL_PAIR = new Set(['gpt-6.1-sol', 'gpt-6-astra']);
+function closeModelCaveat(expected, predictions) {
+  const list = (Array.isArray(predictions) ? predictions : [predictions]).filter(Boolean);
+  if (!CLOSE_MODEL_PAIR.has(expected)) return '';
+  if (!list.some((p) => p !== expected && CLOSE_MODEL_PAIR.has(p))) return '';
+  return ' 注：上游提示 gpt-6.1-sol 与 gpt-6-astra 输出分布非常接近，两者分辨结果可能不准确，请结合 SQLite 遥测综合判断。';
+}
+
 export function userNotice(alert) {
-  if (alert.level === 'confirmed_mismatch') return `ModelTrace Guard：首次异常后的 ${alert.retryCount} 次复测全部与预期模型 ${JSON.stringify(alert.expected)} 不一致。复测第一候选依次为 ${JSON.stringify(alert.predictions || [alert.prediction])}。已要求智能体立刻停止原任务并告知用户，等待用户决定后续操作。`;
+  if (alert.level === 'confirmed_mismatch') return `ModelTrace Guard：首次异常后的 ${alert.retryCount} 次复测全部与预期模型 ${JSON.stringify(alert.expected)} 不一致。复测第一候选依次为 ${JSON.stringify(alert.predictions || [alert.prediction])}。已要求智能体立刻停止原任务并告知用户，等待用户决定后续操作。${closeModelCaveat(alert.expected, alert.predictions || [alert.prediction])}`;
   if (alert.level === 'telemetry_downgrade') {
     const used = alert.details?.usedPercent !== undefined && alert.details?.usedPercent !== null ? `，额度已用 ${alert.details.usedPercent}%` : '';
     const reasonText = alert.details?.reason ? `（${alert.details.reason}）` : '';
@@ -95,7 +104,7 @@ export function userNotice(alert) {
     return `ModelTrace Guard 警报：本地 SQLite 遥测发现服务端降级指令${reasonText}（连续第 ${count} 次）。预期模型为 ${JSON.stringify(alert.expected)}，降级分流至 ${JSON.stringify(alert.prediction)}${used}。已触发 fast-fail 阻断工具执行，请切换节点或调整配置。`;
   }
   const strength = { candidate_mismatch: '候选排序不一致，但证据不足', difference_signal: '一次较强的指纹差异线索', repeated_difference: '近期重复的同语言指纹差异线索' }[alert.level];
-  return `ModelTrace Guard 提醒：${new Date(alert.at).toISOString()} 的抽样中，预期模型为 ${JSON.stringify(alert.expected)}，指纹第一候选为 ${JSON.stringify(alert.prediction)}（${strength}）。这是未独立校准的实验性结果，不能据此确认模型被替换、降智或厂商作弊；后续匹配也不会抹去本次记录。`;
+  return `ModelTrace Guard 提醒：${new Date(alert.at).toISOString()} 的抽样中，预期模型为 ${JSON.stringify(alert.expected)}，指纹第一候选为 ${JSON.stringify(alert.prediction)}（${strength}）。这是未独立校准的实验性结果，不能据此确认模型被替换、降智或厂商作弊；后续匹配也不会抹去本次记录。${closeModelCaveat(alert.expected, [alert.prediction])}`;
 }
 
 export function acknowledgeAlerts(state, ids, now) {

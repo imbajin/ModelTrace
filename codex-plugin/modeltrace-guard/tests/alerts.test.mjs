@@ -7,6 +7,7 @@ import { queueAlert, acknowledgeAlerts, pendingAlerts, userNotice } from '../scr
 import { newState, readState, schedule, withState } from '../scripts/state.mjs';
 import { handleHook, loadArtifacts } from '../scripts/guard.mjs';
 import { run } from './fixture-runner.mjs';
+import { SAMPLE_GPT_6_LUNA } from './sample-fixtures.mjs';
 
 const session = 'notification-synthetic-fixture';
 const event = (hook, extra = {}) => ({ session_id: session, model: 'gpt-5.4', turn_id: 'turn-1', hook_event_name: hook, ...extra });
@@ -25,8 +26,18 @@ test('known-label mismatches alert at weak and strong levels; unknown labels nev
   const weak = queueAlert(s, sample({ challenge: 'weak', outcome: 'inconclusive', closedSetWeight: .4, expectedWeight: .3 }));
   assert.equal(weak.level, 'candidate_mismatch'); assert.ok(userNotice(weak).includes('证据不足'));
   assert.equal(queueAlert(s, sample({ expectedWeight: null, outcome: 'unknown_expected_model' })), null);
+  assert.equal(queueAlert(s, sample({ outcome: 'open_set_rejected' })), null);
   assert.equal(queueAlert(s, sample({ prediction: 'gpt-5.4', outcome: 'compatible' })), null);
   assert.equal(s.alerts.length, 2);
+});
+
+test('userNotice adds close-model caveat only for gpt-6.1-sol vs gpt-6-astra', () => {
+  const closeAlert = { at: 1000, level: 'difference_signal', expected: 'gpt-6.1-sol', prediction: 'gpt-6-astra' };
+  assert.match(userNotice(closeAlert), /gpt-6\.1-sol 与 gpt-6-astra 输出分布非常接近/);
+  const haltClose = { at: 1000, level: 'confirmed_mismatch', retryCount: 2, expected: 'gpt-6-astra', prediction: 'gpt-6.1-sol', predictions: ['gpt-6.1-sol', 'gpt-6.1-sol'] };
+  assert.match(userNotice(haltClose), /gpt-6\.1-sol 与 gpt-6-astra 输出分布非常接近/);
+  const normalAlert = { at: 1000, level: 'difference_signal', expected: 'gpt-6-astra', prediction: 'gpt-6-luna' };
+  assert.ok(!userNotice(normalAlert).includes('分布非常接近'));
 });
 
 test('own submit hook injects an immediate agent notification without counting a work tool', async (t) => {
@@ -78,8 +89,8 @@ test('Stop gives at most one notification continuation, with a visible fallback 
 test('real submit transport returns notify action and durable alert for a synthetic known-model mismatch', async (t) => {
   const dir = await fixture(t), flags = ['--session', session, '--data-dir', dir];
   const { bank, analyzeGlobalOutputs } = await loadArtifacts();
-  // Synthetic values ONLY validate plumbing; no monitoring accuracy claim.
-  const numbers = JSON.stringify(Array.from({ length: 300 }, (_, i) => (i * 37 + 11) % 355 + 1));
+  // Saved reference fixture ONLY validates plumbing; no monitoring accuracy claim.
+  const numbers = SAMPLE_GPT_6_LUNA;
   const predicted = analyzeGlobalOutputs([{ text: numbers, expected_count: 300 }], bank).results[0].model;
   const expected = bank.models.find((m) => m.id !== predicted).id;
   await withState(dir, session, (s) => { s.expected = expected; s.pending = { id: 'transport-test', count: 300, epoch: s.epoch, language: 'en', expiresAt: Date.now() + 30000 }; });

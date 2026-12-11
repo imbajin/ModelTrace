@@ -8,7 +8,7 @@ let selected = access.get('session') || '', snapshot = null, dirty = false, load
 let archivePage = null, archiveKind = 'recent', notificationsEnabled = false, alertStreamStarted = false;
 const languageNames = { zh: '中文', en: '英语', ja: '日语', ko: '韩语', fr: '法语', de: '德语', es: '西语', pt: '葡语', ru: '俄语', ar: '阿语' };
 const outcomes = {
-  compatible: ['本次相符', 'good'], inconclusive: ['证据不足', 'warning'], unknown_expected_model: ['预期标签未收录', 'warning'], missing_expected_model: ['未获取预期模型', 'warning'],
+  compatible: ['本次相符', 'good'], inconclusive: ['证据不足', 'warning'], open_set_rejected: ['拒绝归因（开集）', 'warning'], unknown_expected_model: ['预期标签未收录', 'warning'], missing_expected_model: ['未获取预期模型', 'warning'],
   difference_signal: ['单次强差异', 'bad'], repeated_difference: ['重复差异', 'bad'], candidate_mismatch: ['弱候选不一致', 'warning'],
   not_started: ['尚未开启', 'neutral'], disabled: ['已停止监测', 'neutral'], coverage_gap: ['覆盖缺口', 'warning'], hooks_unverified: ['Hooks 尚未验证', 'warning'],
   awaiting_sample: ['后台检测待完成', 'neutral'], insufficient_evidence: ['等待更多证据', 'neutral'],
@@ -88,7 +88,7 @@ function renderTrace(state) {
 function renderHistory(state) {
   const filter = $('filter').value;
   const records = archivePage ? archivePage.rows.map((r) => archiveKind === 'samples' ? { ...r, type: 'sample' } : archiveKind === 'alerts' ? { ...r, type: r.level, model: `${r.expected} → ${r.prediction}` } : r) : [...state.samples.map((s) => ({ ...s, type: 'sample' })), ...state.events.filter((e) => !['probe_scored', 'model_mismatch_alert'].includes(e.type))].sort((a, b) => b.at - a.at);
-  const filtered = records.filter((r) => filter === 'all' || (filter === 'gap' ? r.type === 'probe_missed' : r.type === 'sample' && r.expectedWeight !== null && r.expected && r.expected !== r.prediction));
+  const filtered = records.filter((r) => filter === 'all' || (filter === 'gap' ? r.type === 'probe_missed' : r.type === 'sample' && r.expectedWeight !== null && r.expected && r.expected !== r.prediction && r.outcome !== 'open_set_rejected'));
   const rows = filtered.slice(0, 100).map((record) => {
     const row = element('tr');
     const at = element('td', 'table-time'); const button = element('button', 'row-detail', date(record.at)); button.type = 'button'; button.addEventListener('click', () => showDetail(record)); at.append(button);
@@ -135,13 +135,18 @@ function render(state) {
   txt('latest-language', latest ? languageNames[latest.language] || latest.language : '—');
   if (!latest) inlineEmpty($('latest'), '等待第一个有效样本');
   else {
-    $('latest').replaceChildren(element('div', 'latest-model', latest.prediction || '未知'), pill(displayOutcome(latest)), element('p', 'latest-caption', `${date(latest.at)} · ${latest.actualCount} / ${latest.requestedCount} 个整数 · 分段 #${latest.epoch}`));
+    $('latest').replaceChildren(element('div', 'latest-model', displayOutcome(latest) === 'open_set_rejected' ? '未匹配（拒绝归因）' : (latest.prediction || '未知')), pill(displayOutcome(latest)), element('p', 'latest-caption', `${date(latest.at)} · ${latest.actualCount} / ${latest.requestedCount} 个整数 · 分段 #${latest.epoch}`));
     if (latest.fork) $('latest').append(element('p', 'section-note', latest.fork.usage ? `缓存输入 ${latest.fork.usage.cachedInputTokens} / ${latest.fork.usage.inputTokens} tokens` : 'Codex 未返回本次缓存计数'));
-    if (displayOutcome(latest) === 'missing_expected_model') $('latest').append(element('p', 'section-note', '这次采样时尚未获取预期模型，只能列出指纹候选，不能判定一致或不一致。后来获取的标签不会追写进旧样本。'));
+    if (displayOutcome(latest) === 'open_set_rejected') $('latest').append(element('p', 'section-note', `${latest.rejectReasonZh || 'v6 开集判定置信度不足，本次拒绝归因，不计为模型不一致。'}${Number.isFinite(latest.unknownProbability) ? `（未知/库外概率 P(U) = ${(latest.unknownProbability * 100).toFixed(1)}%）` : ''}`));
+    else if (displayOutcome(latest) === 'missing_expected_model') $('latest').append(element('p', 'section-note', '这次采样时尚未获取预期模型，只能列出指纹候选，不能判定一致或不一致。后来获取的标签不会追写进旧样本。'));
     else if (displayOutcome(latest) === 'unknown_expected_model') $('latest').append(element('p', 'section-note', `采样时的预期标签“${latest.expected}”不在参考库中；此处的第一候选来自已有库，并非确认替换。`));
     for (const candidate of latest.top3 || []) {
-      const row = element('div', 'weight-row'), meter = element('meter'); meter.min = 0; meter.max = 1; meter.value = candidate.closedSetWeight; meter.setAttribute('aria-label', `${candidate.model} 闭集权重`);
+      const row = element('div', 'weight-row'), meter = element('meter'); meter.min = 0; meter.max = 1; meter.value = candidate.closedSetWeight; meter.setAttribute('aria-label', `${candidate.model} 绝对概率`);
       row.append(element('span', 'weight-label', candidate.model), meter, element('span', 'weight-number', Number(candidate.closedSetWeight).toFixed(3))); $('weights').append(row);
+    }
+    if (Number.isFinite(latest.unknownProbability)) {
+      const row = element('div', 'weight-row'), meter = element('meter'); meter.min = 0; meter.max = 1; meter.value = latest.unknownProbability; meter.setAttribute('aria-label', '未知 / 库外模型 (U) 概率');
+      row.append(element('span', 'weight-label', '未知 / 库外模型 (U)'), meter, element('span', 'weight-number', Number(latest.unknownProbability).toFixed(3))); $('weights').append(row);
     }
   }
   $('config-fields').disabled = !state.enabled; $('save').disabled = !state.enabled; $('stop').disabled = !state.enabled;

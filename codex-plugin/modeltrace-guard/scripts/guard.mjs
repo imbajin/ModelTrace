@@ -784,7 +784,11 @@ export async function run(args, env = process.env, receipt = null) {
         language: p.language, languageAndContextCalibrated: false,
         fork: receipt.fork,
         ...(p.confirmationId ? { confirmationId: p.confirmationId, retryIndex: p.retryIndex, retryTarget: p.retryTarget } : {}),
-        ...evidence, top3: result.results.slice(0, 3).map(({ model, probability }) => ({ model, closedSetWeight: probability })),
+        ...evidence, top3: result.results.slice(0, 3).map(({ model, probability, in_library_probability }) => ({
+          model,
+          closedSetWeight: probability,
+          ...(Number.isFinite(in_library_probability) ? { inLibraryWeight: in_library_probability } : {}),
+        })),
         numbers, sampleSha256: digest(JSON.stringify(numbers)), bankSha256: metadata.bankSha256, scorerSha256: metadata.scorerSha256,
       };
       state.samples.push(sample);
@@ -793,7 +797,12 @@ export async function run(args, env = process.env, receipt = null) {
       state.lastSampleAt = now;
       state.pending = null;
       state.lastOutcome = sample.outcome;
-      record(state, 'probe_scored', now, { challenge: p.id, outcome: sample.outcome, prediction: sample.prediction });
+      record(state, 'probe_scored', now, {
+        challenge: p.id,
+        outcome: sample.outcome,
+        prediction: sample.prediction,
+        ...(sample.decision ? { decision: sample.decision, unknownProbability: sample.unknownProbability, rejectReason: sample.rejectReason } : {}),
+      });
       schedule(state, now);
       const alert = queueAlert(state, sample);
       updateConfirmation(state, sample, p, now);
