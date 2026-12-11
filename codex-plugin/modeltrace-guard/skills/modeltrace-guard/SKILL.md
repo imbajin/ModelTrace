@@ -20,8 +20,8 @@ Run `node <guard> doctor` to verify bundled files. `doctor --fork true` addition
 Run `start` with only the requested overrides:
 
 - `--expected <exact-label>` sets the comparison label; `--expected auto` follows Codex metadata. `models` lists bank labels. Missing metadata and a nonempty unlisted model are different outcomes; neither is a mismatch.
-- `--tool-min 60 --tool-max 100` sets a random interval of observed work-tool completions (the default). Equal values fix the interval. Existing tasks retain their saved intervals until configured. No elapsed-time scheduling or turn/task count caps.
-- `--retry-count 3` sets additional tests after an initial mismatch; default 3, allowed 1–100. A request such as “复测改成 5 次” maps to `configure --retry-count 5`.
+- `--tool-min 250 --tool-max 500` sets a random interval of observed work-tool completions (the default). Equal values fix the interval. Existing tasks retain their saved intervals until configured. No elapsed-time scheduling or turn/task count caps.
+- `--retry-count 2` sets additional tests after an initial mismatch; default 2, allowed 1–100. A request such as “复测改成 5 次” maps to `configure --retry-count 5`.
 - `--pending-seconds 180` is the issuance-to-completion deadline, not sampling frequency. Changes apply only to newly issued checkpoints.
 - `--languages zh,en,ja,ko,fr,de,es,pt,ru,ar` selects the random language pool. Default `zh,en`; one language fixes it.
 
@@ -37,7 +37,7 @@ The runner creates one native, persisted baseline fork from the task's stored hi
 
 The baseline preserves Codex's persisted history, not unseen in-flight memory. A mid-turn fork can contain Codex's interruption marker. Probe arrays stay outside the parent task; its existing messages remain unchanged. Language variation and a fixed prefix do not guarantee an invisible test or a cache hit. Report returned cached-token counts when available; null means unavailable. A fork samples its own continuation, not proof of how an earlier parent request was routed.
 
-On a runner error, report the recorded coverage gap and the returned diagnostic code/stage when available. A queued follow-up is not a successful check. Do not fabricate a result or fall back to in-context generation. At most one checkpoint runs per task. Probe failures, expiry, compaction, changed comparison conditions and interruptions do not count as mismatches.
+On a runner error, report the recorded coverage gap and the returned diagnostic code/stage when available. A queued follow-up is not a successful check. Do not fabricate a result or fall back to in-context generation. At most one checkpoint runs per task. Probe failures, expiry, compaction, changed comparison conditions, interruptions and v6 `open_set_rejected` abstentions do not count as mismatches.
 
 ## Notify, retry, halt
 

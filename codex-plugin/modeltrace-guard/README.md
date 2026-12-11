@@ -20,6 +20,13 @@ codex plugin marketplace add .
 codex plugin add modeltrace-guard@modeltrace
 ```
 
+本地源码更新后，Codex 仍会运行 `~/.codex/plugins/cache/modeltrace/modeltrace-guard/` 下的缓存拷贝，需清理缓存并重新安装后再新开会话：
+
+```powershell
+codex plugin remove modeltrace-guard@modeltrace
+codex plugin add modeltrace-guard@modeltrace
+```
+
 市场入口为仓库根的 `.agents/plugins/marketplace.json`，插件位于 `codex-plugin/modeltrace-guard/`，清单为该目录下的 `.codex-plugin/plugin.json`。
 
 需要 Node.js 18+，以及支持原生快照 fork、临时任务、任务删除和异步 hooks 的 Codex App Server。可用 `node scripts/guard.mjs doctor --fork true` 检查兼容性。若系统有多个运行时，将 `MODELTRACE_CODEX_PATH` 设置为 Codex 桌面应用配套可执行文件的绝对路径。
@@ -35,7 +42,7 @@ codex plugin add modeltrace-guard@modeltrace
 
 对目标任务说：
 
-> 使用 $modeltrace-guard 为本任务开启监测，每隔 60–100 次工作工具调用检测，异常后复测 3 次，使用中文和英语。
+> 使用 $modeltrace-guard 为本任务开启监测，每隔 250–500 次工作工具调用检测，异常后复测 2 次，使用中文和英语。
 
 > 把复测次数改成 5 次。
 
@@ -46,7 +53,7 @@ codex plugin add modeltrace-guard@modeltrace
 ```powershell
 node scripts/guard.mjs doctor
 node scripts/guard.mjs doctor --fork true
-node scripts/guard.mjs start --tool-min 60 --tool-max 100 --retry-count 3 --languages zh,en
+node scripts/guard.mjs start --tool-min 250 --tool-max 500 --retry-count 2 --languages zh,en
 node scripts/guard.mjs configure --retry-count 5
 node scripts/guard.mjs status
 node scripts/guard.mjs dashboard
@@ -59,14 +66,14 @@ node scripts/guard.mjs stop
 
 | 设置 | 默认与含义 |
 | --- | --- |
-| `--tool-min N --tool-max M` | 60–100 次观察到的工作工具完成；N=M 固定间隔 |
-| `--retry-count N` | 首次不一致后额外复测，默认 3，允许 1–100 |
+| `--tool-min N --tool-max M` | 250–500 次观察到的工作工具完成；N=M 固定间隔（可用 `MODELTRACE_TOOL_MIN` / `MODELTRACE_TOOL_MAX` 覆盖） |
+| `--retry-count N` | 首次不一致后额外复测，默认 2，允许 1–100（可用 `MODELTRACE_RETRY_COUNT` 覆盖） |
 | `--pending-seconds N` | 从发出探针到完成评分的时限，默认 180 秒，不是检测间隔 |
 | `--languages zh,en,...` | 默认中英；支持 zh/en/ja/ko/fr/de/es/pt/ru/ar，单项固定语言 |
 
 没有每轮或任务累计探针数量上限。普通检查按工具间隔进行，空闲不启动新采样，已开始的后台检查可在本轮回答结束后完成。同一任务最多一个在途探针；多个工具同时完成不会重复发起。修改设置不清空历史；当前复测组保持创建时的配置。
 
-升级保留已有任务保存的间隔。要调整已开启任务，可在仪表盘保存 60–100，或对该任务说“把探测间隔改成 60–100 次工具调用”。
+升级保留已有任务保存的间隔。要调整已开启任务，可在仪表盘保存 250–500，或对该任务说“把探测间隔改成 250–500 次工具调用”。
 
 仪表盘按任务区分监测状态，不按工作目录合并。首次后台快照会从 Codex 任务元数据读取真实标题，用户自定义名称优先；标题暂不可用时显示“未命名任务（工作目录）”及时间。列表同时保留已停止任务的历史记录，并标明开关状态。打开页面或选择任务不会开启探测。
 
@@ -120,6 +127,8 @@ API Key 登录、自定义服务地址、代理和自定义 CA 配置继续使�
 指纹库来自 ModelTrace 仓库的 `data/unified_bank.json`，评分器来自 `static/fingerprint-core.js`，主题来自 `static/styles.css`。它们随插件打包，来源与校验和见 `assets/provenance.json`，运行时不自动下载或更新。
 
 检测结果是参考库内的指纹相似性比较，反映 fork 请求的输出特征，不是主任务此前请求的后端身份认证。长上下文、语言和输出通道可能改变数字分布；共享上下文的复测结果也可能相关。同上下文与多语言条件下的误报率未经过独立校准。此外，`gpt-6.1-sol` 与 `gpt-6-astra` 输出分布非常接近，两者之间的分辨结果可能不准确。
+
+插件已默认接入 v6 开集拒绝归因（`decision: "reject"`）：当未知/库外概率过高、近亲区分度不足或绝对概率未达阈值时，样本记为 `open_set_rejected` 并保留 `unknownProbability` 与 `rejectReasonZh`，不会触发模型不一致告警或任务停工。
 
 提供离线评估入口：`node scripts/evaluate-calibration.mjs <独立验证集.jsonl>`。验证集需标记 `split: holdout`、`mode: ephemeral_fork`、受控来源的真实模型、预期模型、候选、语言、快照 ID、样本 ID、bank hash 和复测序号；脚本按快照整组计算观察到的误报/停工率，不假定“三次误报概率等于单次概率的三次方”。不提供数据时会明确返回尚无独立验证记录，不自动采集、不拟合阈值或修改库。
 
