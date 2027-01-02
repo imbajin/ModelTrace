@@ -368,13 +368,14 @@ export async function replaceStateFile(temporary, filename, { timeoutMs = 1000, 
   }
 }
 
-export async function withState(directory, session, callback, { lockTimeoutMs = STATE_LOCK_TIMEOUT_MS } = {}) {
+export async function withState(directory, session, callback, { lockTimeoutMs = STATE_LOCK_TIMEOUT_MS, onTiming } = {}) {
   if (!Number.isSafeInteger(lockTimeoutMs) || lockTimeoutMs < 0 || lockTimeoutMs > 60000) throw new Error('lockTimeoutMs must be an integer in 0..60000');
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const filename = sessionPath(directory, session);
   const lockname = `${filename}.lock`;
   let lock;
-  const deadline = performance.now() + lockTimeoutMs;
+  const start = performance.now();
+  const deadline = start + lockTimeoutMs;
   while (!lock) {
     const attempt = await attemptStateLock(lockname);
     lock = attempt.lock;
@@ -382,6 +383,7 @@ export async function withState(directory, session, callback, { lockTimeoutMs = 
     if (attempt.error.code === 'EEXIST' && await reapDeadLock(lockname)) continue;
     const remaining = deadline - performance.now();
     if (remaining <= 0) {
+      onTiming?.({ waitMs: performance.now() - start, busy: true });
       const busy = new Error(`State busy; retry. Timed out after ${lockTimeoutMs}ms waiting for task state: ${lockname}`, { cause: attempt.error });
       busy.code = 'MODELTRACE_STATE_BUSY'; busy.lockTimeoutMs = lockTimeoutMs;
       throw busy;
@@ -389,12 +391,12 @@ export async function withState(directory, session, callback, { lockTimeoutMs = 
     // Avoid synchronized contenders repeatedly waking on the same 30ms tick.
     await delay(Math.min(remaining, randomInt(20, 51)));
   }
+  const acquired = performance.now();
   const temporary = `${filename}.${process.pid}.${randomUUID()}.tmp`;
   try {
-    // Initialization is covered by cleanup too; a failed write/fsync must not
-    // leave an empty lease owned by this still-running process.
+    // The lease is process coordination only. Other processes see the write
+    // without a disk flush. Keep the durable flush on the state file below.
     await lock.writeFile(JSON.stringify({ pid: process.pid, nonce: randomUUID(), at: Date.now() }));
-    await lock.sync();
     const state = await readState(directory, session) || newState(session);
     if (state.samplingMode !== 'fork') {
       abandon(state, Date.now(), 'migrated_to_fork');
@@ -418,12 +420,21 @@ export async function withState(directory, session, callback, { lockTimeoutMs = 
       await removeSnapshot(directory, state.forkSnapshot); state.forkSnapshot = null;
     }
     await compactHistory(state, directory);
+    const writeStart = performance.now();
+    let syncStart, synced;
     const file = await open(temporary, 'wx', 0o600);
-    try { await file.writeFile(JSON.stringify(state, null, 2) + '\n'); await file.sync(); }
+    try {
+      await file.writeFile(JSON.stringify(state, null, 2) + '\n');
+      syncStart = performance.now();
+      await file.sync();
+      synced = performance.now();
+    }
     finally { await file.close(); }
     // Replacement retries consume only the remaining wait budget (and at
     // most one second), including on the synchronous foreground path.
     await replaceStateFile(temporary, filename, { timeoutMs: Math.max(0, Math.min(1000, deadline - performance.now())) });
+    onTiming?.({ waitMs: acquired - start, updateMs: writeStart - acquired,
+      writeMs: syncStart - writeStart, syncMs: synced - syncStart, replaceMs: performance.now() - synced });
     return result;
   } finally {
     try { await unlink(temporary).catch((error) => { if (error.code !== 'ENOENT') throw error; }); }

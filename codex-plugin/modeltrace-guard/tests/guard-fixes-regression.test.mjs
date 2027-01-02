@@ -1271,3 +1271,84 @@ test('real hook CLI regression: real SQLite BEGIN EXCLUSIVE lock stacked with st
 });
 
 
+
+test('slow telemetry holds no writer lease and cannot replay a committed degradation', async (t) => {
+  const dir = await tempDir(t);
+  const session = 'parallel-read';
+  const event = { session_id: session, hook_event_name: 'PostToolUse', tool_name: 'Bash' };
+  const env = { CODEX_LOGS_DB: path.join(dir, 'logs.sqlite') };
+  initTestDb(env.CODEX_LOGS_DB);
+  const rows = [{
+    id: 11, ts: 1, thread_id: session,
+    feedback_log_body: 'url=/responses status=200 headers={"x-codex-safety-buffering-enabled":"true"}',
+  }];
+  let concurrent;
+  const sqliteExec = async () => {
+    concurrent = await handleHook(event, dir, 200, undefined, {
+      background: true, env, dependencies: { sqliteExec: async () => rows },
+    });
+    return rows;
+  };
+  await handleHook(event, dir, 100, undefined, { background: true, env, dependencies: { sqliteExec } });
+  const state = await readState(dir, session);
+  assert.ok(concurrent);
+  assert.equal(state.hooksSeen, 2);
+  assert.equal(state.lastHookAt, 200);
+  assert.equal(state.lastSqliteLogIds[session], 11);
+  assert.equal(state.consecutiveDegradedCount, 1);
+  assert.equal(state.taskHalt, null);
+  assert.equal(state.lastTelemetryGap, null);
+});
+
+test('out-of-order reads cannot overwrite a newer coverage decision in either direction', async (t) => {
+  const dir = await tempDir(t);
+  const env = { CODEX_LOGS_DB: path.join(dir, 'logs.sqlite') };
+  initTestDb(env.CODEX_LOGS_DB);
+  const fail = async () => { throw new Error('fixture failure'); };
+  const success = async () => [];
+  for (const newerFails of [true, false]) {
+    const session = 'order-' + newerFails;
+    const event = { session_id: session, hook_event_name: 'PostToolUse' };
+    const run = (at, sqliteExec) => handleHook(event, dir, at, undefined, {
+      background: true, env, dependencies: { sqliteExec },
+    });
+    await run(100, async () => {
+      await run(200, newerFails ? fail : success);
+      return newerFails ? success() : fail();
+    });
+    const state = await readState(dir, session);
+    assert.equal(state.hooksSeen, 2);
+    assert.equal(state.lastTelemetryGap?.error, newerFails ? 'fixture failure' : undefined);
+    assert.equal(state.events.filter(e => e.type === 'telemetry_coverage_gap').length, 1);
+  }
+});
+
+test('a healthy row read before another hook issues a canary cannot clear that halt', async (t) => {
+  const dir = await tempDir(t);
+  const session = 'canary-race';
+  const env = { CODEX_LOGS_DB: path.join(dir, 'logs.sqlite') };
+  initTestDb(env.CODEX_LOGS_DB);
+  const sqliteExec = async () => {
+    await withState(dir, session, state => {
+      state.taskHalt = { id: 'new', source: 'telemetry', canaryActive: true, attempt: 1, goalPaused: true };
+    });
+    return [{ id: 1, ts: 1, thread_id: session, feedback_log_body: 'url=/responses status=200 headers={}' }];
+  };
+  await handleHook({ session_id: session, hook_event_name: 'PostToolUse' }, dir, 100, undefined,
+    { background: true, env, dependencies: { sqliteExec } });
+  const state = await readState(dir, session);
+  assert.equal(state.taskHalt.id, 'new');
+  assert.equal(state.lastTelemetryGap, null);
+});
+
+test('the query excludes committed payloads without skipping a new child row', async (t) => {
+  const dir = await tempDir(t);
+  const dbPath = path.join(dir, 'logs.sqlite');
+  initTestDb(dbPath);
+  insertTestLog(dbPath, { id: 1, ts: 2, threadId: 'root', body: 'url=/responses' });
+  insertTestLog(dbPath, { id: 2, ts: 1, threadId: 'root', body: 'url=/responses' });
+  insertTestLog(dbPath, { id: 3, ts: 1, threadId: 'child', body: 'url=/responses' });
+  const { queryLatestRecordsPerSession } = await import('../scripts/sqlite-checker.mjs');
+  const rows = await queryLatestRecordsPerSession({ dbPath, sessionIds: ['root', 'child'], cursors: { root: 1 } });
+  assert.deepEqual(rows.map(row => row.id), [3]);
+});

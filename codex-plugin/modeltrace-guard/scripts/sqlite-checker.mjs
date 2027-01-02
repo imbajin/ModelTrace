@@ -227,7 +227,7 @@ export async function queryLatestRecord({ dbPath, sessionId, limit = 500, env = 
   return null;
 }
 
-export async function queryLatestRecordsPerSession({ dbPath, sessionIds = [], env = process.env, execFn, timeout, deadline } = {}) {
+export async function queryLatestRecordsPerSession({ dbPath, sessionIds = [], cursors, env = process.env, execFn, timeout, deadline } = {}) {
   const targetDb = path.resolve(dbPath || getDefaultDbPath(env));
   if (!existsSync(targetDb)) return [];
 
@@ -236,60 +236,68 @@ export async function queryLatestRecordsPerSession({ dbPath, sessionIds = [], en
 
   const resolvedDeadline = deadline ?? (timeout !== undefined ? Date.now() + timeout : undefined);
 
-  if (uniqueIds.length === 1) {
-    const escaped = `'${String(uniqueIds[0]).replace(/'/g, "''")}'`;
-    const sql = `SELECT id, ts, feedback_log_body, thread_id FROM logs WHERE thread_id = ${escaped} AND target = 'codex_http_client::client' AND feedback_log_body LIKE '%/responses%' ORDER BY ts DESC, ts_nanos DESC, id DESC LIMIT 1;`;
-    const rows = await runQuery(targetDb, sql, { execFn, timeout, deadline: resolvedDeadline });
-    return Array.isArray(rows) ? rows : [];
-  }
-
   const subqueries = uniqueIds.map((id) => {
     const escaped = `'${String(id).replace(/'/g, "''")}'`;
-    return `SELECT id, ts, feedback_log_body, thread_id FROM logs WHERE thread_id = ${escaped} AND target = 'codex_http_client::client' AND feedback_log_body LIKE '%/responses%' ORDER BY ts DESC, ts_nanos DESC, id DESC LIMIT 1`;
+    const latest = `SELECT id, ts, feedback_log_body, thread_id FROM logs WHERE thread_id = ${escaped} AND target = 'codex_http_client::client' AND feedback_log_body LIKE '%/responses%' ORDER BY ts DESC, ts_nanos DESC, id DESC LIMIT 1`;
+    // Filter *after* LIMIT to preserve timestamp ordering even for late inserts.
+    // Never serialize an already committed payload across the CLI boundary.
+    const cursor = cursors?.[id];
+    return `SELECT * FROM (${latest})` + (Number.isSafeInteger(cursor) ? ` WHERE id > ${cursor}` : '');
   });
-  const sql = subqueries.map((q) => `SELECT * FROM (${q})`).join(' UNION ALL ') + ';';
+  const sql = subqueries.join(' UNION ALL ') + ';';
   const rows = await runQuery(targetDb, sql, { execFn, timeout, deadline: resolvedDeadline });
   return Array.isArray(rows) ? rows : [];
 }
 
-export async function checkSqliteSessions({ dbPath, sessions = [], env = process.env, execFn, timeout, deadline } = {}) {
+export async function readSqliteBatch({ dbPath, sessionIds = [], cursors, env = process.env, execFn, timeout, deadline } = {}) {
   try {
     const targetDb = path.resolve(dbPath || getDefaultDbPath(env));
-    if (!existsSync(targetDb)) return { checked: false, reason: 'database_not_found', results: [] };
-    const sessionIds = sessions.map((s) => s.sessionId).filter(Boolean);
-    if (!sessionIds.length) return { checked: true, results: [] };
+    if (!existsSync(targetDb)) return { checked: false, reason: 'database_not_found', rows: [] };
+    if (!sessionIds.length) return { checked: true, rows: [] };
     const resolvedDeadline = deadline ?? (timeout !== undefined ? Date.now() + timeout : undefined);
     if (resolvedDeadline && Date.now() >= resolvedDeadline) {
-      return { checked: false, error: 'SQLite query deadline exceeded (budget exhausted)', results: [] };
+      return { checked: false, error: 'SQLite query deadline exceeded (budget exhausted)', rows: [] };
     }
-    const rows = await queryLatestRecordsPerSession({ dbPath: targetDb, sessionIds, env, execFn, timeout, deadline: resolvedDeadline });
-    const results = [];
-    for (const sessConfig of sessions) {
-      const row = rows.find((r) => {
-        const tid = (r.thread_id || parseLogBody(r.feedback_log_body).threadId || '').trim();
-        return tid === sessConfig.sessionId || tid.toLowerCase() === sessConfig.sessionId.toLowerCase();
-      });
-      if (!row) {
-        results.push({ sessionId: sessConfig.sessionId, checked: true, record: null, degraded: false });
-        continue;
-      }
-      if (sessConfig.lastLogId !== null && sessConfig.lastLogId !== undefined && row.id <= sessConfig.lastLogId) {
-        results.push({ sessionId: sessConfig.sessionId, checked: true, record: null, alreadySeen: true, degraded: false });
-        continue;
-      }
-      const analysis = analyzeRecord(row, { expectedModel: sessConfig.expectedModel });
-      results.push({
-        sessionId: sessConfig.sessionId,
-        checked: true,
-        degraded: Boolean(analysis?.degraded),
-        reason: analysis?.reason || null,
-        record: analysis,
-      });
-    }
-    return { checked: true, results };
+    const rows = await queryLatestRecordsPerSession({ dbPath: targetDb, sessionIds, cursors, env, execFn, timeout, deadline: resolvedDeadline });
+    return { checked: true, rows };
   } catch (error) {
-    return { checked: false, error: error.message, results: [] };
+    return { checked: false, error: error.message, rows: [] };
   }
+}
+
+// Resolve cursors and model expectations only against the committed state.
+export function analyzeSqliteBatch(rows, sessions) {
+  const results = [];
+  for (const sessConfig of sessions) {
+    const row = rows.find((r) => {
+      const tid = (r.thread_id || parseLogBody(r.feedback_log_body).threadId || '').trim();
+      return tid === sessConfig.sessionId || tid.toLowerCase() === sessConfig.sessionId.toLowerCase();
+    });
+    if (!row) {
+      results.push({ sessionId: sessConfig.sessionId, checked: true, record: null, degraded: false });
+      continue;
+    }
+    if (sessConfig.lastLogId !== null && sessConfig.lastLogId !== undefined && row.id <= sessConfig.lastLogId) {
+      results.push({ sessionId: sessConfig.sessionId, checked: true, record: null, alreadySeen: true, degraded: false });
+      continue;
+    }
+    const analysis = analyzeRecord(row, { expectedModel: sessConfig.expectedModel });
+    results.push({
+      sessionId: sessConfig.sessionId,
+      checked: true,
+      degraded: Boolean(analysis?.degraded),
+      reason: analysis?.reason || null,
+      record: analysis,
+    });
+  }
+  return { checked: true, results };
+}
+
+export async function checkSqliteSessions({ sessions = [], ...options } = {}) {
+  const batch = await readSqliteBatch({ ...options, sessionIds: sessions.map(s => s.sessionId).filter(Boolean) });
+  if (batch.checked) return analyzeSqliteBatch(batch.rows, sessions);
+  const { rows, ...failure } = batch;
+  return { ...failure, results: [] };
 }
 
 export async function checkSqliteLatest({ dbPath, sessionId, expectedModel, lastLogId = null, env = process.env, execFn, allowGlobalFallback = false, timeout, deadline } = {}) {

@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { LANGUAGES } from './prompts.mjs';
 import { acknowledgeAlerts, pendingAlerts, queueAlert, queueTelemetryAlert, userNotice } from './alerts.mjs';
-import { checkSqliteLatest, checkSqliteSessions } from './sqlite-checker.mjs';
+import { checkSqliteLatest, readSqliteBatch, analyzeSqliteBatch } from './sqlite-checker.mjs';
 import { summarize } from './status.mjs';
 import { dispatchQueuedCleanups, removeSnapshot, requestCleanupSweep } from './fork-snapshot.mjs';
 export { summarize } from './status.mjs';
@@ -133,6 +133,12 @@ function preToolDecision(event, state, directory, now = Date.now()) {
   return {};
 }
 
+function unavailableState(event) {
+  const reason = 'ModelTrace Guard: task state is unavailable; pause work and tell the user. Retry the state check before continuing. This is a monitoring error, not a model mismatch.';
+  if (event.hook_event_name === 'PreToolUse' && !isControlCommand(event)) return { systemMessage: reason, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } };
+  return { systemMessage: reason };
+}
+
 async function busyHookFallback(event, directory, error, now = Date.now(), { dependencies = {}, env = process.env } = {}) {
   if (error.code !== 'MODELTRACE_STATE_BUSY' || !['PreToolUse', 'Stop'].includes(event.hook_event_name)) throw error;
   let state;
@@ -141,11 +147,7 @@ async function busyHookFallback(event, directory, error, now = Date.now(), { dep
     || event.parent_session_id
     || event.session_id;
   try { state = await readState(directory, targetSession); }
-  catch {
-    const reason = 'ModelTrace Guard: task state is unavailable; pause work and tell the user. Retry the state check before continuing. This is a monitoring error, not a model mismatch.';
-    if (event.hook_event_name === 'PreToolUse' && !isControlCommand(event)) return { systemMessage: reason, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } };
-    return { systemMessage: reason };
-  }
+  catch { return unavailableState(event); }
   // State commits use atomic rename, so readers can enforce the last committed
   // policy without taking or stealing the busy writer's lease. Do not change
   // counts, acknowledge alerts or clear a halt on this read-only path.
@@ -262,6 +264,23 @@ export function migrateLegacySqliteCursor(state, targetSession) {
   return migrated;
 }
 
+// One batched read per hook, outside the cross-process writer lease. A child
+// registering concurrently is covered by its own hook, including its first row.
+async function prepareTelemetry(event, directory, session, isSubagent, env, deadline, dependencies) {
+  let snapshot;
+  try { snapshot = await readState(directory, session); }
+  catch { return { unavailable: true }; }
+  const children = new Set(snapshot?.subagentSessionIds || []);
+  if (isSubagent && event.session_id !== session) children.add(event.session_id);
+  const sessionIds = [session, ...Array.from(children).slice(-50)];
+  const timeout = Math.min(2000, deadline - Date.now() - 1000);
+  if (timeout < 50) return { checked: false, error: 'Hook deadline exhausted before SQLite read' };
+  const batch = await readSqliteBatch({
+    sessionIds, cursors: snapshot?.lastSqliteLogIds, env, timeout, deadline: Date.now() + timeout, execFn: dependencies.sqliteExec,
+  });
+  return { ...batch, sessionIds, halt: snapshot?.taskHalt };
+}
+
 export async function handleHook(event, directory, now = Date.now(), draw = randomInt, { background = false, dependencies = {}, env = process.env } = {}) {
   if (!event || typeof event.session_id !== 'string' || !event.session_id || event.session_id.length > 256) throw new Error('Missing or invalid session_id in hook input');
   const isSubagent = Boolean(event.agent_id || event.parent_session_id);
@@ -273,11 +292,21 @@ export async function handleHook(event, directory, now = Date.now(), draw = rand
   const hookTimeoutMs = dependencies.hookTimeoutMs ?? dependencies.deadlineMs ?? (dependencies.timeoutMs !== undefined && dependencies.timeoutMs <= 5000 ? dependencies.timeoutMs : Number(env.MODELTRACE_HOOK_DEADLINE_MS || 4000));
   const deadline = dependencies.deadline ?? (Date.now() + hookTimeoutMs);
   let haltNeedsPause = false, haltId = null;
-  const lockWaitBudget = Math.min(STATE_LOCK_TIMEOUT_MS, Math.max(50, deadline - Date.now() - 1500));
+  const started = performance.now();
+  const telemetry = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop'].includes(event.hook_event_name)
+    ? await prepareTelemetry(event, directory, targetSession, isSubagent, env, deadline, dependencies)
+    : null;
+  if (telemetry?.unavailable) return unavailableState(event);
+  const readMs = performance.now() - started;
+  // Charge preflight to the existing background ceiling. Foreground hooks
+  // still reserve time for the host goal decision and response.
+  const lockTimeoutMs = background
+    ? Math.max(0, BACKGROUND_STATE_LOCK.lockTimeoutMs - Math.ceil(readMs))
+    : Math.min(STATE_LOCK_TIMEOUT_MS, Math.max(50, deadline - Date.now() - 1500));
   const hookOutput = await withState(directory, targetSession, async (state) => {
     const hook = event.hook_event_name;
-    state.lastHookAt = now;
-    if (background) state.lastBackgroundHookAt = now;
+    state.lastHookAt = Math.max(state.lastHookAt || 0, now);
+    if (background) state.lastBackgroundHookAt = Math.max(state.lastBackgroundHookAt || 0, now);
     state.hooksSeen += 1;
     if (isSubagent && event.session_id && event.session_id !== targetSession) {
       if (!Array.isArray(state.subagentSessionIds)) state.subagentSessionIds = [];
@@ -324,38 +353,26 @@ export async function handleHook(event, directory, now = Date.now(), draw = rand
         if (state.enabled && oldModel) segment(state, now, 'reported_model_changed', draw);
       }
     }
-    if (['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop'].includes(hook)) {
+    if (telemetry) {
+      // A slower old read must not clear or reintroduce a newer coverage gap.
+      const latest = now >= (state.lastTelemetryCheckAt ?? state.lastTelemetryGap?.at ?? 0);
+      if (latest) state.lastTelemetryCheckAt = now;
       try {
-        const trackedSessions = Array.from(new Set([
-          targetSession,
-          ...(state.subagentSessionIds || []),
-          isSubagent ? event.session_id : null,
-        ].filter(Boolean)));
         const logIds = migrateLegacySqliteCursor(state, targetSession);
-        const sessionsConfig = trackedSessions.map((sid) => ({
-          sessionId: sid,
-          expectedModel: sid === targetSession ? (state.expected || state.model) : (state.subagentModels?.[sid] || null),
-          lastLogId: logIds[sid] ?? null,
-        }));
-        const remSqlite = deadline - Date.now() - 1000;
-        if (remSqlite <= 0) {
-          record(state, 'telemetry_coverage_gap', now, { error: 'SQLite query deadline exceeded (budget exhausted)' });
-          state.lastTelemetryGap = { at: now, error: 'SQLite query deadline exceeded (budget exhausted)' };
+        const sessions = (telemetry.sessionIds || [])
+          .filter(sid => sid === targetSession || state.subagentSessionIds?.includes(sid))
+          .map(sid => ({
+            sessionId: sid,
+            expectedModel: sid === targetSession ? (state.expected || state.model) : state.subagentModels?.[sid],
+            lastLogId: logIds[sid] ?? null,
+          }));
+        if (!telemetry.checked) {
+          const error = telemetry.error || telemetry.reason || 'unknown_error';
+          record(state, 'telemetry_coverage_gap', now, { error });
+          if (latest) state.lastTelemetryGap = { at: now, error };
         } else {
-          const sqliteTimeout = Math.max(50, Math.min(2000, remSqlite));
-          const sqliteDeadline = Date.now() + sqliteTimeout;
-          const telemetryBatch = await checkSqliteSessions({
-            sessions: sessionsConfig,
-            env,
-            timeout: sqliteTimeout,
-            deadline: sqliteDeadline,
-          });
-          if (!telemetryBatch.checked) {
-            const errDetail = telemetryBatch.error || telemetryBatch.reason || 'unknown_error';
-            record(state, 'telemetry_coverage_gap', now, { error: errDetail });
-            state.lastTelemetryGap = { at: now, error: errDetail };
-          } else {
-            state.lastTelemetryGap = null;
+          const telemetryBatch = analyzeSqliteBatch(telemetry.rows, sessions);
+          if (latest) state.lastTelemetryGap = null;
           for (const res of telemetryBatch.results) {
             if (!res.record) continue;
             if (!state.lastSqliteLogIds) state.lastSqliteLogIds = {};
@@ -438,7 +455,9 @@ export async function handleHook(event, directory, now = Date.now(), draw = rand
               const degradedSession = state.degradedSession || state.taskHalt?.degradedSession || targetSession;
               const isDegradedSession = degradedSession === res.sessionId;
               if (state.taskHalt?.source === 'telemetry' && !state.taskHalt.exhausted && state.taskHalt.canaryActive) {
-                if (isDegradedSession) {
+                // An observation started before this canary cannot confirm it.
+                if (isDegradedSession && telemetry.halt?.canaryActive &&
+                    telemetry.halt.id === state.taskHalt.id && telemetry.halt.attempt === state.taskHalt.attempt) {
                   record(state, 'telemetry_recovered', now, {
                     sessionId: res.sessionId,
                     logId: res.record.logId,
@@ -463,17 +482,16 @@ export async function handleHook(event, directory, now = Date.now(), draw = rand
             }
           }
         }
-        }
       } catch (err) {
         record(state, 'telemetry_coverage_gap', now, { error: err.message });
-        state.lastTelemetryGap = { at: now, error: err.message };
+        if (latest) state.lastTelemetryGap = { at: now, error: err.message };
       }
     }
     const turnKey = state.turn || 'no-turn';
     const waiting = pendingAlerts(state);
     if (hook === 'PreToolUse') {
       if (state.taskHalt?.source === 'telemetry' && state.taskHalt.pausedUntil && now >= state.taskHalt.pausedUntil && !state.taskHalt.exhausted) {
-        if (!state.taskHalt.canaryActive && !state.lastTelemetryGap) {
+        if (telemetry.checked && !state.taskHalt.canaryActive && !state.lastTelemetryGap) {
           state.taskHalt.canaryActive = true;
           record(state, 'canary_check_issued', now, { halt: state.taskHalt.id, attempt: state.taskHalt.attempt });
           return {};
@@ -601,7 +619,12 @@ export async function handleHook(event, directory, now = Date.now(), draw = rand
     if (expired) return deliver({ systemMessage: 'ModelTrace Guard: a background checkpoint expired. Coverage gap recorded; work may continue.' });
     if (!isSubagent) issue(state, now, draw);
     return deliver({}, hook === 'SessionStart');
-  }, background ? BACKGROUND_STATE_LOCK : { lockTimeoutMs: lockWaitBudget }).catch((error) => busyHookFallback(event, directory, error, now, { dependencies: { ...dependencies, deadline }, env }));
+  }, {
+    lockTimeoutMs,
+    onTiming: env.MODELTRACE_HOOK_TIMING === '1' ? timing => {
+      console.error(JSON.stringify({ hook: event.hook_event_name, readMs, ...timing }));
+    } : undefined,
+  }).catch((error) => busyHookFallback(event, directory, error, now, { dependencies: { ...dependencies, deadline }, env }));
   if (haltNeedsPause && haltId) {
     try {
       const pauseRes = await pauseThreadGoal(targetSession, env, {
