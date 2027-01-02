@@ -23,7 +23,7 @@ function isProcessAlive(pid) {
 async function tempDir(t) {
   const dir = await mkdtemp(path.join(tmpdir(), 'modeltrace-regression-test-'));
   t.after(async () => {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
   return dir;
 }
@@ -42,14 +42,24 @@ function initTestDb(dbFile) {
     CREATE INDEX idx_logs_thread_id_ts ON logs(thread_id, ts DESC, ts_nanos DESC, id DESC);
     CREATE INDEX idx_logs_ts ON logs(ts DESC, ts_nanos DESC, id DESC);
   `;
-  execFileSync('sqlite3', [dbFile, sql]);
+  runSqliteScript(dbFile, sql);
 }
 
 function insertTestLog(dbFile, { id, ts, threadId, target = 'codex_http_client::client', body }) {
   const insertSql = id
     ? `INSERT INTO logs (id, ts, ts_nanos, target, feedback_log_body, thread_id) VALUES (${id}, ${ts}, 0, '${target}', '${body.replace(/'/g, "''")}', '${threadId}');`
     : `INSERT INTO logs (ts, ts_nanos, target, feedback_log_body, thread_id) VALUES (${ts}, 0, '${target}', '${body.replace(/'/g, "''")}', '${threadId}');`;
-  execFileSync('sqlite3', [dbFile, insertSql]);
+  runSqliteScript(dbFile, insertSql);
+}
+
+function runSqliteScript(dbFile, sql) {
+  const sqlite = process.getBuiltinModule?.('node:sqlite');
+  if (sqlite) {
+    const db = new sqlite.DatabaseSync(dbFile);
+    try { db.exec(sql); } finally { db.close(); }
+    return;
+  }
+  execFileSync('sqlite3', [dbFile, sql]);
 }
 
 function createMockCodexClient({ initialStatus = 'active', failOnSet = false, errorMessage = 'Simulated app-server error' } = {}) {
@@ -1187,10 +1197,14 @@ test('real hook CLI regression: real SQLite BEGIN EXCLUSIVE lock stacked with st
   const { DatabaseSync } = await import('node:sqlite');
   const lockerDb = new DatabaseSync(dbFile);
   lockerDb.exec('BEGIN EXCLUSIVE;');
-  t.after(() => {
+  let lockerClosed = false;
+  const closeLocker = () => {
+    if (lockerClosed) return;
+    lockerClosed = true;
     try { lockerDb.exec('ROLLBACK;'); } catch {}
     try { lockerDb.close(); } catch {}
-  });
+  };
+  t.after(closeLocker);
 
   const sessionId = '00000000-0000-0000-0000-000000000020';
   await withState(dataDir, sessionId, (s) => {
@@ -1269,6 +1283,7 @@ test('real hook CLI regression: real SQLite BEGIN EXCLUSIVE lock stacked with st
       assert.equal(err.status, 1, 'pgrep must find no lingering processes');
     }
   }
+  closeLocker();
 });
 
 

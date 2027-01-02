@@ -165,7 +165,8 @@ export async function openAppServer(env = process.env, protocolOptions = {}) {
   if (deadline && Date.now() >= deadline) {
     throw new Error('App-server initialization timed out (deadline exceeded)');
   }
-  const child = spawn(executable, ['app-server', '--stdio'], {
+  const nodeScript = /\.(?:mjs|cjs|js)$/i.test(executable);
+  const child = spawn(nodeScript ? process.execPath : executable, [...(nodeScript ? [executable] : []), 'app-server', '--stdio'], {
     windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
     env: { ...env, MODELTRACE_PROBE_PROCESS: '1' },
   });
