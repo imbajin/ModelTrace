@@ -281,7 +281,7 @@ async function prepareTelemetry(event, directory, session, isSubagent, env, dead
   const cursors = snapshot ? migrateLegacySqliteCursor(snapshot, session) : {};
   const readAt = performance.timeOrigin + performance.now();
   const batch = await readSqliteBatch({
-    sessionIds, cursors, env, timeout, deadline: Date.now() + timeout, execFn: dependencies.sqliteExec,
+    sessionIds, cursors, lookback: true, env, timeout, deadline: Date.now() + timeout, execFn: dependencies.sqliteExec,
   });
   return { ...batch, sessionIds, cursors, halt: snapshot?.taskHalt, readAt };
 }
@@ -297,6 +297,14 @@ function acceptObservation(state, telemetry, res, now) {
       telemetry.halt.attempt !== halt.attempt)) return false;
 
   const cursor = state.lastSqliteLogIds[sessionId] || 0;
+  if (res.resetId && !halt) {
+    state.telemetryResetIds ||= {};
+    state.telemetryResetIds[sessionId] = res.resetId;
+    if (state.degradedSession === sessionId) {
+      state.degradedSession = null;
+      state.consecutiveDegradedCount = 0;
+    }
+  }
   const recent = state.recentTelemetryIds ||= [];
   if (row.logId === cursor || recent.includes(row.logId)) return false;
   state.recentTelemetryIds = [...recent.slice(-255), row.logId];
@@ -330,6 +338,7 @@ export async function handleHook(event, directory, now = Date.now(), draw = rand
   const deadline = dependencies.deadline ?? (Date.now() + hookTimeoutMs);
   let haltNeedsPause = false, haltId = null;
   const started = performance.now();
+  const receivedAt = performance.timeOrigin + started;
   const telemetry = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop'].includes(event.hook_event_name)
     ? await prepareTelemetry(event, directory, targetSession, isSubagent, env, deadline, dependencies)
     : null;
@@ -345,21 +354,26 @@ export async function handleHook(event, directory, now = Date.now(), draw = rand
     state.lastHookAt = Math.max(state.lastHookAt || 0, now);
     if (background) state.lastBackgroundHookAt = Math.max(state.lastBackgroundHookAt || 0, now);
     state.hooksSeen += 1;
+    const isCurrent = at => !at || receivedAt >= at || at > performance.timeOrigin + performance.now();
     if (isSubagent && event.session_id && event.session_id !== targetSession) {
       if (!Array.isArray(state.subagentSessionIds)) state.subagentSessionIds = [];
       if (!state.subagentSessionIds.includes(event.session_id)) {
         state.subagentSessionIds = [...state.subagentSessionIds, event.session_id].slice(-50);
       }
-      if (typeof event.model === 'string' && event.model && now >= (state.subagentModelAt?.[event.session_id] || 0)) {
+      if (typeof event.model === 'string' && event.model && isCurrent(state.subagentModelAt?.[event.session_id])) {
         state.subagentModelAt ||= {};
-        state.subagentModelAt[event.session_id] = now;
+        state.subagentModelAt[event.session_id] = receivedAt;
         if (!state.subagentModels) state.subagentModels = {};
         state.subagentModels[event.session_id] = event.model;
       }
     }
     // A slow preflight must not undo a later turn, interrupt or model change.
-    const currentTurn = !isSubagent && now >= (state.lastParentHookAt || 0) && setTurn(state, event.turn_id);
-    if (currentTurn) state.lastParentHookAt = now;
+    const lifecycle = ['SessionStart', 'UserPromptSubmit', 'Interrupt', 'SessionEnd', 'PreCompact'].includes(hook);
+    const sameTurn = !event.turn_id || event.turn_id === state.turn;
+    const currentTurn = !isSubagent && (sameTurn || isCurrent(state.lastTurnAt)) &&
+      (!lifecycle || isCurrent(state.lastLifecycleAt)) && setTurn(state, event.turn_id);
+    if (currentTurn && lifecycle) state.lastLifecycleAt = receivedAt;
+    if (currentTurn && !sameTurn) state.lastTurnAt = receivedAt;
     if (currentTurn && ['SessionStart', 'UserPromptSubmit'].includes(hook)) { state.runtimePaused = false; state.runtimeEndedAt = null; }
     if (currentTurn && hook === 'SessionStart' && ['startup', 'resume'].includes(event.source)) {
       requestCleanupSweep(directory);
@@ -385,7 +399,8 @@ export async function handleHook(event, directory, now = Date.now(), draw = rand
       await removeSnapshot(directory, state.forkSnapshot); state.forkSnapshot = null;
     }
     if (currentTurn && workspaceName(event.cwd)) state.workspaceName = workspaceName(event.cwd);
-    if (currentTurn && typeof event.model === 'string' && event.model) {
+    if (currentTurn && typeof event.model === 'string' && event.model && isCurrent(state.lastModelAt)) {
+      state.lastModelAt = receivedAt;
       if (state.model !== event.model) {
         const oldModel = state.model;
         state.model = event.model;
@@ -407,6 +422,7 @@ export async function handleHook(event, directory, now = Date.now(), draw = rand
             sessionId: sid,
             expectedModel: sid === targetSession ? (state.expected || state.model) : state.subagentModels?.[sid],
             lastLogId: telemetry.cursors[sid] ?? null,
+            committedId: state.lastSqliteLogIds[sid],
           }));
         if (!telemetry.checked) {
           const error = telemetry.error || telemetry.reason || 'unknown_error';

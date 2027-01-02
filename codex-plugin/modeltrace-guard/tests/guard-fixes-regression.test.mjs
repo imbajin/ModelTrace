@@ -1399,3 +1399,48 @@ test('a late session preflight cannot resume an interrupted task or revert its m
   assert.equal(state.runtimePaused, true);
   assert.equal(state.model, 'new');
 });
+
+test('a later degradation cannot skip a pending healthy response and falsely halt', async (t) => {
+  const dir = await tempDir(t);
+  const session = 'broken-streak';
+  const event = { session_id: session, hook_event_name: 'PostToolUse' };
+  const env = { CODEX_LOGS_DB: path.join(dir, 'logs.sqlite') };
+  initTestDb(env.CODEX_LOGS_DB);
+  const append = (id, degraded) => insertTestLog(env.CODEX_LOGS_DB, {
+    id, ts: id, threadId: session,
+    body: 'url=/responses status=200 headers=' + JSON.stringify({ 'x-codex-safety-buffering-enabled': String(degraded) }),
+  });
+  const run = (now, sqliteExec) => handleHook(event, dir, now, undefined,
+    { background: true, env, dependencies: { sqliteExec } });
+  append(9, true);
+  await run(100);
+  append(10, false);
+  await run(200, async (db, sql) => {
+    const { runQuery } = await import('../scripts/sqlite-checker.mjs');
+    const rows = await runQuery(db, sql);
+    append(11, true);
+    await run(300);
+    return rows;
+  });
+  const state = await readState(dir, session);
+  assert.equal(state.hooksSeen, 3);
+  assert.equal(state.taskHalt, null);
+  assert.equal(state.lastSqliteLogIds[session], 11);
+  assert.equal(state.consecutiveDegradedCount, 1);
+});
+
+test('an ordinary tool racing a compact restart cannot suppress lifecycle bookkeeping', async (t) => {
+  const dir = await tempDir(t);
+  const event = { session_id: 'restart', turn_id: 'same-turn' };
+  await handleHook({ ...event, hook_event_name: 'PreCompact' }, dir, 100);
+  const sqliteExec = async () => {
+    await handleHook({ ...event, hook_event_name: 'PreToolUse', model: 'new' }, dir, 300);
+    return [];
+  };
+  await handleHook({ ...event, hook_event_name: 'SessionStart', source: 'compact', model: 'old' },
+    dir, 200, undefined, { background: true, env: {}, dependencies: { sqliteExec } });
+  const state = await readState(dir, event.session_id);
+  assert.equal(state.hooksSeen, 3);
+  assert.equal(state.compacting, false);
+  assert.equal(state.model, 'new');
+});

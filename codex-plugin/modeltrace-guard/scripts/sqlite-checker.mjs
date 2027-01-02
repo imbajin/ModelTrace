@@ -227,7 +227,7 @@ export async function queryLatestRecord({ dbPath, sessionId, limit = 500, env = 
   return null;
 }
 
-export async function queryLatestRecordsPerSession({ dbPath, sessionIds = [], cursors, env = process.env, execFn, timeout, deadline } = {}) {
+export async function queryLatestRecordsPerSession({ dbPath, sessionIds = [], cursors, lookback = false, env = process.env, execFn, timeout, deadline } = {}) {
   const targetDb = path.resolve(dbPath || getDefaultDbPath(env));
   if (!existsSync(targetDb)) return [];
 
@@ -238,10 +238,18 @@ export async function queryLatestRecordsPerSession({ dbPath, sessionIds = [], cu
 
   const subqueries = uniqueIds.map((id) => {
     const escaped = `'${String(id).replace(/'/g, "''")}'`;
-    const latest = `SELECT id, ts, feedback_log_body, thread_id FROM logs WHERE thread_id = ${escaped} AND target = 'codex_http_client::client' AND feedback_log_body LIKE '%/responses%' ORDER BY ts DESC, ts_nanos DESC, id DESC LIMIT 1`;
+    const cursor = cursors?.[id];
+    // Only the hook asks for context. A newly tracked session must never
+    // replay its history. Bound both the lookup and the returned log bodies.
+    const limit = lookback && Number.isSafeInteger(cursor) ? 8 : 1;
+    const latest = `SELECT id, ts, ts_nanos, feedback_log_body, thread_id FROM logs WHERE thread_id = ${escaped} AND target = 'codex_http_client::client' AND feedback_log_body LIKE '%/responses%' ORDER BY ts DESC, ts_nanos DESC, id DESC LIMIT ${limit}`;
+    // Keep the newest timestamp as a sentinel even when its payload has
+    // been seen. A later insert with an older timestamp must not replace it.
+    if (limit > 1) {
+      return `SELECT id, ts, ts_nanos, thread_id, CASE WHEN id > ${cursor} THEN feedback_log_body END AS feedback_log_body FROM (${latest})`;
+    }
     // Filter *after* LIMIT to preserve timestamp ordering even for late inserts.
     // Never serialize an already committed payload across the CLI boundary.
-    const cursor = cursors?.[id];
     return `SELECT * FROM (${latest})` + (Number.isSafeInteger(cursor) ? ` WHERE id > ${cursor}` : '');
   });
   const sql = subqueries.join(' UNION ALL ') + ';';
@@ -249,7 +257,7 @@ export async function queryLatestRecordsPerSession({ dbPath, sessionIds = [], cu
   return Array.isArray(rows) ? rows : [];
 }
 
-export async function readSqliteBatch({ dbPath, sessionIds = [], cursors, env = process.env, execFn, timeout, deadline } = {}) {
+export async function readSqliteBatch({ dbPath, sessionIds = [], cursors, lookback = false, env = process.env, execFn, timeout, deadline } = {}) {
   try {
     const targetDb = path.resolve(dbPath || getDefaultDbPath(env));
     if (!existsSync(targetDb)) return { checked: false, reason: 'database_not_found', rows: [] };
@@ -258,7 +266,7 @@ export async function readSqliteBatch({ dbPath, sessionIds = [], cursors, env = 
     if (resolvedDeadline && Date.now() >= resolvedDeadline) {
       return { checked: false, error: 'SQLite query deadline exceeded (budget exhausted)', rows: [] };
     }
-    const rows = await queryLatestRecordsPerSession({ dbPath: targetDb, sessionIds, cursors, env, execFn, timeout, deadline: resolvedDeadline });
+    const rows = await queryLatestRecordsPerSession({ dbPath: targetDb, sessionIds, cursors, lookback, env, execFn, timeout, deadline: resolvedDeadline });
     return { checked: true, rows };
   } catch (error) {
     return { checked: false, error: error.message, rows: [] };
@@ -269,10 +277,11 @@ export async function readSqliteBatch({ dbPath, sessionIds = [], cursors, env = 
 export function analyzeSqliteBatch(rows, sessions) {
   const results = [];
   for (const sessConfig of sessions) {
-    const row = rows.find((r) => {
+    const matches = rows.filter((r) => {
       const tid = (r.thread_id || parseLogBody(r.feedback_log_body).threadId || '').trim();
       return tid === sessConfig.sessionId || tid.toLowerCase() === sessConfig.sessionId.toLowerCase();
     });
+    const [row, ...prior] = matches.sort((a, b) => b.ts - a.ts || b.ts_nanos - a.ts_nanos || b.id - a.id);
     if (!row) {
       results.push({ sessionId: sessConfig.sessionId, checked: true, record: null, degraded: false });
       continue;
@@ -281,13 +290,19 @@ export function analyzeSqliteBatch(rows, sessions) {
       results.push({ sessionId: sessConfig.sessionId, checked: true, record: null, alreadySeen: true, degraded: false });
       continue;
     }
-    const analysis = analyzeRecord(row, { expectedModel: sessConfig.expectedModel });
+    const expected = { expectedModel: sessConfig.expectedModel };
+    const analysis = analyzeRecord(row, expected);
+    // A healthy response between two degradations breaks the streak even
+    // when its hook loses the commit race. It cannot confirm a canary.
+    const reset = analysis?.degraded && prior.find(r =>
+      r.id > (sessConfig.committedId || 0) && analyzeRecord(r, expected)?.degraded === false);
     results.push({
       sessionId: sessConfig.sessionId,
       checked: true,
       degraded: Boolean(analysis?.degraded),
       reason: analysis?.reason || null,
       record: analysis,
+      ...(reset ? { resetId: reset.id } : {}),
     });
   }
   return { checked: true, results };
