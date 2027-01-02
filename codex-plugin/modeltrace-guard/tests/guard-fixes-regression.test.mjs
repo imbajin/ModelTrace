@@ -1,3 +1,4 @@
+import './isolated-logs.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { chmod, mkdtemp, open, readFile, rm, unlink, writeFile } from 'node:fs/promises';
@@ -1339,6 +1340,13 @@ test('a healthy row read before another hook issues a canary cannot clear that h
   const state = await readState(dir, session);
   assert.equal(state.taskHalt.id, 'new');
   assert.equal(state.lastTelemetryGap, null);
+  assert.equal(state.lastSqliteLogIds[session], undefined);
+  insertTestLog(env.CODEX_LOGS_DB, { id: 1, ts: 1, threadId: session, body: 'url=/responses status=200 headers={}' });
+  await handleHook({ session_id: session, hook_event_name: 'PostToolUse' }, dir, 200, undefined,
+    { background: true, env });
+  const recovered = await readState(dir, session);
+  assert.equal(recovered.taskHalt, null);
+  assert.equal(recovered.lastSqliteLogIds[session], 1);
 });
 
 test('the query excludes committed payloads without skipping a new child row', async (t) => {
@@ -1351,4 +1359,43 @@ test('the query excludes committed payloads without skipping a new child row', a
   const { queryLatestRecordsPerSession } = await import('../scripts/sqlite-checker.mjs');
   const rows = await queryLatestRecordsPerSession({ dbPath, sessionIds: ['root', 'child'], cursors: { root: 1 } });
   assert.deepEqual(rows.map(row => row.id), [3]);
+});
+
+test('reverse commits preserve a distinct earlier degradation without undoing recovery', async (t) => {
+  const dir = await tempDir(t);
+  for (const newerDegraded of [true, false]) {
+    const session = 'reverse-' + newerDegraded;
+    const event = { session_id: session, hook_event_name: 'PostToolUse' };
+    const run = (at, sqliteExec) => handleHook(event, dir, at, undefined,
+      { background: true, env: {}, dependencies: { sqliteExec } });
+    const row = (id, degraded) => [{
+      id, ts: id, thread_id: session,
+      feedback_log_body: 'url=/responses status=200 headers=' +
+        JSON.stringify({ 'x-codex-safety-buffering-enabled': String(degraded) }),
+    }];
+    await run(100, async () => {
+      await run(200, async () => row(11, newerDegraded));
+      return row(10, true);
+    });
+    const state = await readState(dir, session);
+    assert.equal(state.lastSqliteLogIds[session], 11);
+    assert.ok(state.alerts.some(alert => alert.id === 'telemetry-10'));
+    assert.equal(state.consecutiveDegradedCount || 0, newerDegraded ? 2 : 0);
+    assert.equal(Boolean(state.taskHalt), newerDegraded);
+  }
+});
+
+test('a late session preflight cannot resume an interrupted task or revert its model', async (t) => {
+  const dir = await tempDir(t);
+  const event = { session_id: 'late-session', turn_id: 'turn' };
+  const sqliteExec = async () => {
+    await handleHook({ ...event, hook_event_name: 'Interrupt', model: 'new' }, dir, 200);
+    return [];
+  };
+  await handleHook({ ...event, hook_event_name: 'SessionStart', source: 'resume', model: 'old' },
+    dir, 100, undefined, { background: true, env: {}, dependencies: { sqliteExec } });
+  const state = await readState(dir, event.session_id);
+  assert.equal(state.hooksSeen, 2);
+  assert.equal(state.runtimePaused, true);
+  assert.equal(state.model, 'new');
 });

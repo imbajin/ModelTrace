@@ -36,6 +36,9 @@ def burst(plugin, workers, delay, hold=0):
             result = subprocess.run(['node', 'scripts/guard.mjs', 'background-hook'], cwd=plugin,
                                     input=json.dumps(event), text=True, capture_output=True, env=env,
                                     check=True, timeout=20)
+            if result.stderr.startswith('{'):
+                timing = json.loads(result.stderr.strip().splitlines()[-1])
+                assert all(timing[key] >= 0 for key in ('readMs', 'waitMs', 'leaseMs', 'writeMs', 'syncMs'))
             return round((time.monotonic() - start) * 1000), result.stdout
 
         with concurrent.futures.ThreadPoolExecutor(workers) as pool:
@@ -48,6 +51,9 @@ def burst(plugin, workers, delay, hold=0):
                 lease.unlink()
             results = sorted(job.result() for job in futures)
         state = json.loads(next(directory.glob('*.json')).read_text())
+        assert state['hooksSeen'] == workers
+        if 'lastTelemetryCheckAt' in state:
+            assert not any(event['type'] == 'telemetry_coverage_gap' for event in state['events'])
         if not hold:
             assert state['lastSqliteLogIds']['bench'] == 1
         print(plugin, workers, delay, hold, 'ms', [ms for ms, _ in results],

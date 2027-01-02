@@ -394,9 +394,10 @@ export async function withState(directory, session, callback, { lockTimeoutMs = 
   const acquired = performance.now();
   const temporary = `${filename}.${process.pid}.${randomUUID()}.tmp`;
   try {
-    // The lease is process coordination only. Other processes see the write
-    // without a disk flush. Keep the durable flush on the state file below.
+    // A zero-length lease after a crash cannot be safely reaped by PID.
     await lock.writeFile(JSON.stringify({ pid: process.pid, nonce: randomUUID(), at: Date.now() }));
+    await lock.sync();
+    const initialized = performance.now();
     const state = await readState(directory, session) || newState(session);
     if (state.samplingMode !== 'fork') {
       abandon(state, Date.now(), 'migrated_to_fork');
@@ -433,7 +434,7 @@ export async function withState(directory, session, callback, { lockTimeoutMs = 
     // Replacement retries consume only the remaining wait budget (and at
     // most one second), including on the synchronous foreground path.
     await replaceStateFile(temporary, filename, { timeoutMs: Math.max(0, Math.min(1000, deadline - performance.now())) });
-    onTiming?.({ waitMs: acquired - start, updateMs: writeStart - acquired,
+    onTiming?.({ waitMs: acquired - start, leaseMs: initialized - acquired, updateMs: writeStart - initialized,
       writeMs: syncStart - writeStart, syncMs: synced - syncStart, replaceMs: performance.now() - synced });
     return result;
   } finally {

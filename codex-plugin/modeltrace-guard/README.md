@@ -132,7 +132,7 @@ node codex-plugin/verify-parity.mjs
 
 ### 排查 Hook 等待时间
 
-设置环境变量 `MODELTRACE_HOOK_TIMING=1` 后，Hook 在标准错误输出 JSON 计时信息（毫秒）。`readMs` 包含状态快照和 SQLite 预读，`waitMs` 是等待任务写锁的时间，`updateMs` 包含重新读取和更新状态，`writeMs`、`syncMs`、`replaceMs` 分别对应写入临时文件、同步和原子替换。计时信息不包含任务标识、日志正文或路径。默认关闭。
+设置环境变量 `MODELTRACE_HOOK_TIMING=1` 后，Hook 在标准错误输出 JSON 计时信息（毫秒）。`readMs` 包含状态快照和 SQLite 预读，`waitMs` 是等待任务写锁的时间，`leaseMs` 包含锁文件写入和同步，`updateMs` 包含重新读取和更新状态，`writeMs`、`syncMs`、`replaceMs` 分别对应写入临时文件、同步和原子替换。计时信息不包含任务标识、日志正文或路径。默认关闭。
 
 SQLite 按 Hook 开始时已知的会话及当前子任务批量预读。持锁提交时用最新游标去重并重新判断模型。预读之后才出现的行由下一次检查处理。真实的数据库错误、状态锁超时和磁盘同步阻塞仍可能导致检测缺口。
 

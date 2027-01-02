@@ -269,16 +269,53 @@ export function migrateLegacySqliteCursor(state, targetSession) {
 async function prepareTelemetry(event, directory, session, isSubagent, env, deadline, dependencies) {
   let snapshot;
   try { snapshot = await readState(directory, session); }
-  catch { return { unavailable: true }; }
+  catch {
+    // A transient snapshot failure must not bypass the authoritative locked read.
+    return { checked: false, error: 'State snapshot unavailable before SQLite read' };
+  }
   const children = new Set(snapshot?.subagentSessionIds || []);
   if (isSubagent && event.session_id !== session) children.add(event.session_id);
   const sessionIds = [session, ...Array.from(children).slice(-50)];
   const timeout = Math.min(2000, deadline - Date.now() - 1000);
   if (timeout < 50) return { checked: false, error: 'Hook deadline exhausted before SQLite read' };
+  const cursors = snapshot ? migrateLegacySqliteCursor(snapshot, session) : {};
+  const readAt = performance.timeOrigin + performance.now();
   const batch = await readSqliteBatch({
-    sessionIds, cursors: snapshot?.lastSqliteLogIds, env, timeout, deadline: Date.now() + timeout, execFn: dependencies.sqliteExec,
+    sessionIds, cursors, env, timeout, deadline: Date.now() + timeout, execFn: dependencies.sqliteExec,
   });
-  return { ...batch, sessionIds, halt: snapshot?.taskHalt };
+  return { ...batch, sessionIds, cursors, halt: snapshot?.taskHalt, readAt };
+}
+
+// Concurrent reads can commit in reverse order. Keep a bounded record of
+// observations that raced past a snapshot, without storing any log bodies.
+function acceptObservation(state, telemetry, res, now) {
+  const { sessionId, record: row } = res;
+  const halt = state.taskHalt;
+  const recovering = halt?.source === 'telemetry' && halt.canaryActive &&
+    (state.degradedSession || halt.degradedSession || state.session) === sessionId;
+  if (recovering && (!telemetry.halt?.canaryActive || telemetry.halt.id !== halt.id ||
+      telemetry.halt.attempt !== halt.attempt)) return false;
+
+  const cursor = state.lastSqliteLogIds[sessionId] || 0;
+  const recent = state.recentTelemetryIds ||= [];
+  if (row.logId === cursor || recent.includes(row.logId)) return false;
+  state.recentTelemetryIds = [...recent.slice(-255), row.logId];
+  if (row.logId <= cursor) {
+    if (!res.degraded) return false;
+    // Preserve the alert but never resurrect a recovered sequence, step a
+    // newer halt, or count an observation across an explicit resume.
+    if (halt || row.logId <= (state.telemetryResetIds?.[sessionId] || 0)) {
+      queueTelemetryAlert(state, row, now);
+      return false;
+    }
+  }
+  state.lastSqliteLogIds[sessionId] = Math.max(cursor, row.logId);
+  state.lastSqliteLogId = Math.max(state.lastSqliteLogId || 0, row.logId);
+  if (!res.degraded) {
+    state.telemetryResetIds ||= {};
+    state.telemetryResetIds[sessionId] = row.logId;
+  }
+  return true;
 }
 
 export async function handleHook(event, directory, now = Date.now(), draw = randomInt, { background = false, dependencies = {}, env = process.env } = {}) {
@@ -296,7 +333,7 @@ export async function handleHook(event, directory, now = Date.now(), draw = rand
   const telemetry = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop'].includes(event.hook_event_name)
     ? await prepareTelemetry(event, directory, targetSession, isSubagent, env, deadline, dependencies)
     : null;
-  if (telemetry?.unavailable) return unavailableState(event);
+  if (telemetry) telemetry.readAt ??= performance.timeOrigin + performance.now();
   const readMs = performance.now() - started;
   // Charge preflight to the existing background ceiling. Foreground hooks
   // still reserve time for the host goal decision and response.
@@ -313,12 +350,16 @@ export async function handleHook(event, directory, now = Date.now(), draw = rand
       if (!state.subagentSessionIds.includes(event.session_id)) {
         state.subagentSessionIds = [...state.subagentSessionIds, event.session_id].slice(-50);
       }
-      if (typeof event.model === 'string' && event.model) {
+      if (typeof event.model === 'string' && event.model && now >= (state.subagentModelAt?.[event.session_id] || 0)) {
+        state.subagentModelAt ||= {};
+        state.subagentModelAt[event.session_id] = now;
         if (!state.subagentModels) state.subagentModels = {};
         state.subagentModels[event.session_id] = event.model;
       }
     }
-    const currentTurn = !isSubagent && setTurn(state, event.turn_id);
+    // A slow preflight must not undo a later turn, interrupt or model change.
+    const currentTurn = !isSubagent && now >= (state.lastParentHookAt || 0) && setTurn(state, event.turn_id);
+    if (currentTurn) state.lastParentHookAt = now;
     if (currentTurn && ['SessionStart', 'UserPromptSubmit'].includes(hook)) { state.runtimePaused = false; state.runtimeEndedAt = null; }
     if (currentTurn && hook === 'SessionStart' && ['startup', 'resume'].includes(event.source)) {
       requestCleanupSweep(directory);
@@ -355,16 +396,17 @@ export async function handleHook(event, directory, now = Date.now(), draw = rand
     }
     if (telemetry) {
       // A slower old read must not clear or reintroduce a newer coverage gap.
-      const latest = now >= (state.lastTelemetryCheckAt ?? state.lastTelemetryGap?.at ?? 0);
-      if (latest) state.lastTelemetryCheckAt = now;
+      const latest = telemetry.readAt >= (state.lastTelemetryCheckAt || 0) ||
+        state.lastTelemetryCheckAt > performance.timeOrigin + performance.now();
+      if (latest) state.lastTelemetryCheckAt = telemetry.readAt;
       try {
-        const logIds = migrateLegacySqliteCursor(state, targetSession);
+        migrateLegacySqliteCursor(state, targetSession);
         const sessions = (telemetry.sessionIds || [])
           .filter(sid => sid === targetSession || state.subagentSessionIds?.includes(sid))
           .map(sid => ({
             sessionId: sid,
             expectedModel: sid === targetSession ? (state.expected || state.model) : state.subagentModels?.[sid],
-            lastLogId: logIds[sid] ?? null,
+            lastLogId: telemetry.cursors[sid] ?? null,
           }));
         if (!telemetry.checked) {
           const error = telemetry.error || telemetry.reason || 'unknown_error';
@@ -374,11 +416,9 @@ export async function handleHook(event, directory, now = Date.now(), draw = rand
           const telemetryBatch = analyzeSqliteBatch(telemetry.rows, sessions);
           if (latest) state.lastTelemetryGap = null;
           for (const res of telemetryBatch.results) {
-            if (!res.record) continue;
-            if (!state.lastSqliteLogIds) state.lastSqliteLogIds = {};
-            state.lastSqliteLogIds[res.sessionId] = Math.max(state.lastSqliteLogIds[res.sessionId] || 0, res.record.logId);
-            state.lastSqliteLogId = Math.max(state.lastSqliteLogId || 0, res.record.logId);
-            if (res.degraded || !state.lastTelemetry || !state.lastTelemetry.degraded) {
+            if (!res.record || !acceptObservation(state, telemetry, res, now)) continue;
+            if (res.record.logId === state.lastSqliteLogIds[res.sessionId] &&
+                (res.degraded || !state.lastTelemetry || !state.lastTelemetry.degraded)) {
               state.lastTelemetry = {
                 at: now,
                 sessionId: res.sessionId,
@@ -455,9 +495,7 @@ export async function handleHook(event, directory, now = Date.now(), draw = rand
               const degradedSession = state.degradedSession || state.taskHalt?.degradedSession || targetSession;
               const isDegradedSession = degradedSession === res.sessionId;
               if (state.taskHalt?.source === 'telemetry' && !state.taskHalt.exhausted && state.taskHalt.canaryActive) {
-                // An observation started before this canary cannot confirm it.
-                if (isDegradedSession && telemetry.halt?.canaryActive &&
-                    telemetry.halt.id === state.taskHalt.id && telemetry.halt.attempt === state.taskHalt.attempt) {
+                if (isDegradedSession) {
                   record(state, 'telemetry_recovered', now, {
                     sessionId: res.sessionId,
                     logId: res.record.logId,
@@ -538,7 +576,7 @@ export async function handleHook(event, directory, now = Date.now(), draw = rand
       if (isSubagent) return deliver({});
       if (event.tool_use_id && state.seenTools.includes(event.tool_use_id)) return deliver({});
       if (event.tool_use_id) state.seenTools = [...state.seenTools.slice(-255), event.tool_use_id];
-      state.lastWorkHookAt = now;
+      state.lastWorkHookAt = Math.max(state.lastWorkHookAt || 0, now);
       // A stopped task (including older dashboard stops) requires explicit start.
       let autoActivate = false;
       if (neverStarted(state) && !state.disabledByUser) {
@@ -626,13 +664,17 @@ export async function handleHook(event, directory, now = Date.now(), draw = rand
     } : undefined,
   }).catch((error) => busyHookFallback(event, directory, error, now, { dependencies: { ...dependencies, deadline }, env }));
   if (haltNeedsPause && haltId) {
+    // Async hooks may outwait the foreground clock. Bound the pause RPC
+    // separately after commit, while honoring explicit end-to-end deadlines.
+    const pauseDeadline = background && dependencies.deadline === undefined
+      ? Date.now() + hookTimeoutMs : deadline;
     try {
       const pauseRes = await pauseThreadGoal(targetSession, env, {
         ...dependencies,
-        deadline,
-        timeoutMs: Math.max(50, deadline - Date.now() - 100),
+        deadline: pauseDeadline,
+        timeoutMs: Math.max(50, pauseDeadline - Date.now() - 100),
       });
-      const remStateBudget = Math.max(10, Math.min(50, deadline - Date.now()));
+      const remStateBudget = Math.max(10, Math.min(50, pauseDeadline - Date.now()));
       await withState(directory, targetSession, (state) => {
         if (state.taskHalt && state.taskHalt.id === haltId) {
           state.taskHalt.goalPaused = Boolean(pauseRes.paused);
@@ -655,7 +697,7 @@ export async function handleHook(event, directory, now = Date.now(), draw = rand
         }
       }
     } catch (error) {
-      const remStateBudget = Math.max(10, Math.min(50, deadline - Date.now()));
+      const remStateBudget = Math.max(10, Math.min(50, pauseDeadline - Date.now()));
       await withState(directory, targetSession, (state) => {
         if (state.taskHalt && state.taskHalt.id === haltId) {
           state.taskHalt.goalPaused = false;
@@ -875,6 +917,7 @@ export async function run(args, env = process.env, receipt = null) {
       if (!state.taskHalt) throw new Error('Task is not halted');
       if (!isForced && options.halt !== state.taskHalt.id) throw new Error('Explicit user-approved resume requires the current halt ID');
       record(state, 'task_resumed', now, { halt: state.taskHalt.id, forced: isForced });
+      state.telemetryResetIds = { ...state.lastSqliteLogIds };
       state.taskHalt = null;
       state.consecutiveDegradedCount = 0;
       state.degradedSession = null;
