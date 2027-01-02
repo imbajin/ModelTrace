@@ -246,7 +246,7 @@ export async function queryLatestRecordsPerSession({ dbPath, sessionIds = [], cu
     // Keep the newest timestamp as a sentinel even when its payload has
     // been seen. A later insert with an older timestamp must not replace it.
     if (limit > 1) {
-      return `SELECT id, ts, ts_nanos, thread_id, CASE WHEN id > ${cursor} THEN feedback_log_body END AS feedback_log_body FROM (${latest})`;
+      return `SELECT id, ts, ts_nanos, CASE WHEN id > ${cursor} THEN feedback_log_body END AS feedback_log_body, thread_id FROM (${latest})`;
     }
     // Filter *after* LIMIT to preserve timestamp ordering even for late inserts.
     // Never serialize an already committed payload across the CLI boundary.
@@ -294,15 +294,24 @@ export function analyzeSqliteBatch(rows, sessions) {
     const analysis = analyzeRecord(row, expected);
     // A healthy response between two degradations breaks the streak even
     // when its hook loses the commit race. It cannot confirm a canary.
-    const reset = analysis?.degraded && prior.find(r =>
-      r.id > (sessConfig.committedId || 0) && analyzeRecord(r, expected)?.degraded === false);
+    const afterResetIds = [];
+    let reset;
+    if (analysis?.degraded) {
+      for (const earlier of prior) {
+        if (earlier.id <= (sessConfig.committedId || 0) || earlier.id >= row.id) continue;
+        const previous = analyzeRecord(earlier, expected);
+        if (!previous) continue;
+        if (!previous.degraded) { reset = earlier; break; }
+        afterResetIds.push(earlier.id);
+      }
+    }
     results.push({
       sessionId: sessConfig.sessionId,
       checked: true,
       degraded: Boolean(analysis?.degraded),
       reason: analysis?.reason || null,
       record: analysis,
-      ...(reset ? { resetId: reset.id } : {}),
+      ...(reset ? { resetId: reset.id, afterResetIds } : {}),
     });
   }
   return { checked: true, results };

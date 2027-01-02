@@ -304,6 +304,11 @@ function acceptObservation(state, telemetry, res, now) {
       state.degradedSession = null;
       state.consecutiveDegradedCount = 0;
     }
+    // Count the suffix after recovery only once, even if a slower hook
+    // subsequently commits one of those same responses.
+    const suffix = res.afterResetIds.filter(id => !state.recentTelemetryIds?.includes(id));
+    state.consecutiveDegradedCount = (state.consecutiveDegradedCount || 0) + suffix.length;
+    state.recentTelemetryIds = [...(state.recentTelemetryIds || []), ...suffix].slice(-256);
   }
   const recent = state.recentTelemetryIds ||= [];
   if (row.logId === cursor || recent.includes(row.logId)) return false;
@@ -370,9 +375,14 @@ export async function handleHook(event, directory, now = Date.now(), draw = rand
     // A slow preflight must not undo a later turn, interrupt or model change.
     const lifecycle = ['SessionStart', 'UserPromptSubmit', 'Interrupt', 'SessionEnd', 'PreCompact'].includes(hook);
     const sameTurn = !event.turn_id || event.turn_id === state.turn;
+    // A prompt may overtake SessionStart, but never supersedes its setup.
+    const boundary = hook === 'SessionStart' ? state.lastSessionBoundaryAt : state.lastLifecycleAt;
     const currentTurn = !isSubagent && (sameTurn || isCurrent(state.lastTurnAt)) &&
-      (!lifecycle || isCurrent(state.lastLifecycleAt)) && setTurn(state, event.turn_id);
-    if (currentTurn && lifecycle) state.lastLifecycleAt = receivedAt;
+      (!lifecycle || isCurrent(boundary)) && setTurn(state, event.turn_id);
+    if (currentTurn && lifecycle) {
+      if (isCurrent(state.lastLifecycleAt)) state.lastLifecycleAt = receivedAt;
+      if (hook !== 'UserPromptSubmit') state.lastSessionBoundaryAt = receivedAt;
+    }
     if (currentTurn && !sameTurn) state.lastTurnAt = receivedAt;
     if (currentTurn && ['SessionStart', 'UserPromptSubmit'].includes(hook)) { state.runtimePaused = false; state.runtimeEndedAt = null; }
     if (currentTurn && hook === 'SessionStart' && ['startup', 'resume'].includes(event.source)) {
@@ -387,7 +397,18 @@ export async function handleHook(event, directory, now = Date.now(), draw = rand
     // Inactive tasks also receive late tool completions during interrupts and compaction.
     if (currentTurn && (hook === 'Interrupt' || hook === 'SessionEnd')) state.runtimePaused = true;
     if (currentTurn && hook === 'SessionEnd') state.runtimeEndedAt = now;
-    if (currentTurn && hook === 'PreCompact') state.compacting = true;
+    if (currentTurn && hook === 'PreCompact') {
+      state.compacting = true;
+      state.compactionStartedAt = receivedAt;
+    }
+    // Compaction belongs to the session. Its completion may arrive after
+    // the next prompt. Finish only the matching cycle, without rolling back
+    // the new turn, its model, or an intervening interrupt.
+    if (!currentTurn && !isSubagent && state.compacting && hook === 'SessionStart' &&
+        ['compact', 'resume', 'clear'].includes(event.source) && isCurrent(state.compactionStartedAt)) {
+      state.compacting = false;
+      if (state.enabled) segment(state, now, 'context_compaction', draw);
+    }
     if (currentTurn && !state.enabled && hook === 'SessionStart' &&
         ['compact', 'clear', 'resume', 'startup'].includes(event.source)) state.compacting = false;
     if (currentTurn && typeof event.transcript_path === 'string' && path.isAbsolute(event.transcript_path)) state.transcriptPath = event.transcript_path;

@@ -1359,6 +1359,11 @@ test('the query excludes committed payloads without skipping a new child row', a
   const { queryLatestRecordsPerSession } = await import('../scripts/sqlite-checker.mjs');
   const rows = await queryLatestRecordsPerSession({ dbPath, sessionIds: ['root', 'child'], cursors: { root: 1 } });
   assert.deepEqual(rows.map(row => row.id), [3]);
+  for (const sessionIds of [['root', 'child'], ['child', 'root']]) {
+    const mixed = await queryLatestRecordsPerSession({ dbPath, sessionIds, cursors: { root: 1 }, lookback: true });
+    assert.equal(mixed.find(row => row.thread_id === 'child')?.feedback_log_body, 'url=/responses');
+    assert.equal(mixed.find(row => row.id === 1).feedback_log_body, null);
+  }
 });
 
 test('reverse commits preserve a distinct earlier degradation without undoing recovery', async (t) => {
@@ -1427,20 +1432,44 @@ test('a later degradation cannot skip a pending healthy response and falsely hal
   assert.equal(state.taskHalt, null);
   assert.equal(state.lastSqliteLogIds[session], 11);
   assert.equal(state.consecutiveDegradedCount, 1);
+  append(12, false);
+  append(13, true);
+  append(14, true);
+  await run(400);
+  const halted = await readState(dir, session);
+  assert.equal(halted.consecutiveDegradedCount, 2);
+  assert.equal(halted.taskHalt.source, 'telemetry');
 });
 
-test('an ordinary tool racing a compact restart cannot suppress lifecycle bookkeeping', async (t) => {
+for (const overtaking of ['PreToolUse', 'UserPromptSubmit']) {
+  test(`${overtaking} racing a compact restart cannot suppress lifecycle bookkeeping`, async (t) => {
+    const dir = await tempDir(t);
+    const event = { session_id: 'restart', turn_id: 'same-turn' };
+    await handleHook({ ...event, hook_event_name: 'PreCompact' }, dir, 100);
+    const sqliteExec = async () => {
+      await handleHook({ ...event, hook_event_name: overtaking, model: 'new' }, dir, 300);
+      return [];
+    };
+    await handleHook({ ...event, hook_event_name: 'SessionStart', source: 'compact', model: 'old' },
+      dir, 200, undefined, { background: true, env: {}, dependencies: { sqliteExec } });
+    const state = await readState(dir, event.session_id);
+    assert.equal(state.hooksSeen, 3);
+    assert.equal(state.compacting, false);
+    assert.equal(state.model, 'new');
+  });
+}
+
+test('a later prompt cannot discard a same-turn resume self-check', async (t) => {
   const dir = await tempDir(t);
-  const event = { session_id: 'restart', turn_id: 'same-turn' };
-  await handleHook({ ...event, hook_event_name: 'PreCompact' }, dir, 100);
+  const event = { session_id: 'resume-race', turn_id: 'same-turn' };
+  await withState(dir, event.session_id, state => { state.enabled = true; });
   const sqliteExec = async () => {
-    await handleHook({ ...event, hook_event_name: 'PreToolUse', model: 'new' }, dir, 300);
+    await handleHook({ ...event, hook_event_name: 'UserPromptSubmit' }, dir, 200);
     return [];
   };
-  await handleHook({ ...event, hook_event_name: 'SessionStart', source: 'compact', model: 'old' },
-    dir, 200, undefined, { background: true, env: {}, dependencies: { sqliteExec } });
+  await handleHook({ ...event, hook_event_name: 'SessionStart', source: 'resume' },
+    dir, 100, undefined, { background: true, env: {}, dependencies: { sqliteExec } });
   const state = await readState(dir, event.session_id);
-  assert.equal(state.hooksSeen, 3);
-  assert.equal(state.compacting, false);
-  assert.equal(state.model, 'new');
+  assert.equal(state.runtimeStartedAt, 100);
+  assert.ok(state.events.some(event => event.type === 'runtime_self_check_requested'));
 });
