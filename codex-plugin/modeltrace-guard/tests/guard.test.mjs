@@ -1,3 +1,4 @@
+import './isolated-logs.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
